@@ -1,13 +1,13 @@
 import fcntl
 from pathlib import Path
-from typing import TextIO
+from typing import BinaryIO
 
 
 class InstanceAlreadyRunning(RuntimeError):
     pass
 
 
-def acquire_instance_lock(lock_path: Path) -> TextIO:
+def acquire_instance_lock(lock_path: Path) -> BinaryIO:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(lock_path, "ab")
     try:
