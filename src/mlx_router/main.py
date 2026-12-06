@@ -56,32 +56,42 @@ def serve(config: Config, argv_deps: Deps) -> int:
             return 3
         apply_memory_limits(config.max_memory_gb, argv_deps.mx_module)
         embedder = load_embedder(snapshot, argv_deps.mlx_embeddings_module, argv_deps.mx_module)
-        queue = BatchQueue(ttl_seconds=config.ttl_seconds)
-        app = create_app(config.model, queue)
+        queue: BatchQueue | None = None
+        worker: threading.Thread | None = None
+        started = False
+        installed = False
+        previous = None
         stop = threading.Event()
-        worker = threading.Thread(
-            target=run_worker,
-            args=(queue, embedder, stop),
-            name="mlx-router-worker",
-            daemon=False,
-        )
-        worker.start()
-
-        def _on_sigint(_signum: int, _frame: object) -> None:
-            stop.set()
-            queue.close()
-
-        previous = signal.getsignal(signal.SIGINT)
-        signal.signal(signal.SIGINT, _on_sigint)
         try:
+            queue = BatchQueue(ttl_seconds=config.ttl_seconds)
+            app = create_app(config.model, queue)
+            worker = threading.Thread(
+                target=run_worker,
+                args=(queue, embedder, stop),
+                name="mlx-router-worker",
+                daemon=False,
+            )
+            worker.start()
+            started = True
+
+            def _on_sigint(_signum: int, _frame: object) -> None:
+                stop.set()
+                queue.close()
+
+            previous = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _on_sigint)
+            installed = True
             argv_deps.serve_http(app, "127.0.0.1", config.port)
+            return 0
         finally:
-            signal.signal(signal.SIGINT, previous)
+            if installed:
+                signal.signal(signal.SIGINT, previous)
             stop.set()
-            queue.close()
-            worker.join()
+            if queue is not None:
+                queue.close()
+            if started:
+                worker.join()
             embedder.close()
-        return 0
     finally:
         lock.close()
 

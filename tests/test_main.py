@@ -3,6 +3,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from mlx_router.cli import Config
 from mlx_router.lock import acquire_instance_lock
 from mlx_router.main import Deps, serve
@@ -153,3 +155,62 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
     assert cleared["n"] == 1
     assert limits["memory"] == int(4.0 * 1024**3)
     assert limits["cache"] == 256 * 1024 * 1024
+
+
+def test_failure_after_start_closes_embedder_and_joins(tmp_path, monkeypatch):
+    _home(monkeypatch, tmp_path)
+    cleared = {"n": 0}
+    joined: list[threading.Thread] = []
+
+    def download(*, repo_id: str, cache_dir: str) -> str:
+        snapshot = Path(cache_dir) / "snap"
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x")
+        return str(snapshot)
+
+    class _Mlx:
+        def load(self, _snapshot_dir: object) -> tuple[object, object]:
+            return object(), object()
+
+        def generate(self, *_args, **_kwargs):
+            raise AssertionError("generate")
+
+    class _Mx:
+        def set_memory_limit(self, _nbytes: int) -> None:
+            return None
+
+        def set_cache_limit(self, _nbytes: int) -> None:
+            return None
+
+        def clear_cache(self) -> None:
+            cleared["n"] += 1
+
+    def serve_http(_app, _host, _port):
+        raise AssertionError("serve")
+
+    real_signal = signal.signal
+    calls = {"n": 0}
+
+    def fail_install(signum, handler):
+        if signum == signal.SIGINT:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("signal install failed")
+        return real_signal(signum, handler)
+
+    monkeypatch.setattr(signal, "signal", fail_install)
+
+    import mlx_router.main as main_mod
+
+    class _TrackingThread(threading.Thread):
+        def join(self, timeout=None):
+            joined.append(self)
+            return super().join(timeout)
+
+    monkeypatch.setattr(main_mod.threading, "Thread", _TrackingThread)
+    deps = Deps(download, _Mlx(), _Mx(), serve_http)
+    with pytest.raises(RuntimeError, match="signal install failed"):
+        serve(_config(tmp_path), deps)
+    assert cleared["n"] == 1
+    assert len(joined) == 1
+    assert not joined[0].is_alive()
