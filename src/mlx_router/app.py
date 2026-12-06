@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+import time
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from mlx_router.errors import openai_error
+from mlx_router.queue import (
+    BatchQueue,
+    Busy,
+    EmptyInput,
+    InputTooLong,
+    RequestExpired,
+    ShuttingDown,
+    estimate_tokens,
+)
+
+
+def _error(message: str, type_: str, code: str, status: int) -> JSONResponse:
+    return JSONResponse(openai_error(message, type_, code), status_code=status)
+
+
+def _texts(raw: object) -> list[str] | None:
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        return list(raw)
+    return None
+
+
+def create_app(model_id: str, queue: BatchQueue) -> Starlette:
+    async def models(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "object": "list",
+                "data": [{"id": model_id, "object": "model"}],
+            }
+        )
+
+    async def embeddings(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return _error("invalid input", "invalid_request_error", "invalid_input", 400)
+        if not isinstance(body, dict):
+            return _error("invalid input", "invalid_request_error", "invalid_input", 400)
+        if body.get("model") != model_id:
+            return _error(
+                "model not found",
+                "invalid_request_error",
+                "model_not_found",
+                404,
+            )
+        if "input" not in body:
+            return _error("invalid input", "invalid_request_error", "invalid_input", 400)
+        texts = _texts(body["input"])
+        if texts is None:
+            return _error("invalid input", "invalid_request_error", "invalid_input", 400)
+        try:
+            job = queue.try_submit(texts, time.monotonic())
+        except EmptyInput:
+            return _error("empty input", "invalid_request_error", "empty_input", 400)
+        except InputTooLong:
+            return _error(
+                "context length exceeded",
+                "invalid_request_error",
+                "context_length_exceeded",
+                400,
+            )
+        except Busy:
+            return _error("server busy", "server_error", "busy", 429)
+        except ShuttingDown:
+            return _error("shutting down", "server_error", "shutting_down", 503)
+        try:
+            vectors = job.future.result()
+        except RequestExpired:
+            return _error("request expired", "server_error", "timeout", 408)
+        except ShuttingDown:
+            return _error("shutting down", "server_error", "shutting_down", 503)
+        estimated = sum(estimate_tokens(text) for text in texts)
+        return JSONResponse(
+            {
+                "object": "list",
+                "model": model_id,
+                "data": [
+                    {"object": "embedding", "index": index, "embedding": vector}
+                    for index, vector in enumerate(vectors)
+                ],
+                "usage": {"prompt_tokens": estimated, "total_tokens": estimated},
+            }
+        )
+
+    return Starlette(
+        routes=[
+            Route("/v1/models", models, methods=["GET"]),
+            Route("/v1/embeddings", embeddings, methods=["POST"]),
+        ]
+    )

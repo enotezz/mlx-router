@@ -1,0 +1,208 @@
+import threading
+import time
+
+from starlette.testclient import TestClient
+
+from mlx_router.app import create_app
+from mlx_router.queue import BatchQueue, estimate_tokens
+
+MODEL = "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
+
+
+class _EmbedWorker:
+    def __init__(self, queue: BatchQueue) -> None:
+        self.queue = queue
+        self.embedded: list[list[str]] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            batch = self.queue.pop_batch(time.monotonic())
+            if not batch:
+                time.sleep(0.005)
+                continue
+            for job in batch:
+                self.embedded.append(list(job.texts))
+                job.future.set_result([[0.25, 0.5]] * len(job.texts))
+
+
+def _client(queue: BatchQueue) -> TestClient:
+    return TestClient(create_app(MODEL, queue))
+
+
+def test_models_lists_configured_model():
+    client = _client(BatchQueue(ttl_seconds=30))
+    response = client.get("/v1/models")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["object"] == "list"
+    assert body["data"][0]["id"] == MODEL
+    assert body["data"][0]["object"] == "model"
+
+
+def test_string_input_is_one_embedding():
+    queue = BatchQueue(ttl_seconds=30)
+    worker = _EmbedWorker(queue)
+    worker.start()
+    try:
+        response = _client(queue).post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": "ab"},
+        )
+    finally:
+        worker.stop()
+    assert response.status_code == 200
+    body = response.json()
+    assert body["object"] == "list"
+    assert body["model"] == MODEL
+    assert len(body["data"]) == 1
+    assert body["data"][0]["object"] == "embedding"
+    assert body["data"][0]["index"] == 0
+    assert body["data"][0]["embedding"] == [0.25, 0.5]
+    assert body["usage"] == {"prompt_tokens": 1, "total_tokens": 1}
+    assert worker.embedded == [["ab"]]
+
+
+def test_token_id_input_is_rejected():
+    queue = BatchQueue(ttl_seconds=30)
+    calls: list[object] = []
+    original = queue.try_submit
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    queue.try_submit = spy  # type: ignore[method-assign]
+    worker = _EmbedWorker(queue)
+    worker.start()
+    try:
+        response = _client(queue).post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": [1, 2, 3]},
+        )
+        time.sleep(0.02)
+    finally:
+        worker.stop()
+    assert response.status_code == 400
+    body = response.json()
+    assert body["error"]["type"] == "invalid_request_error"
+    assert body["error"]["code"] == "invalid_input"
+    assert worker.embedded == []
+    assert calls == []
+
+
+def test_wrong_model_id():
+    queue = BatchQueue(ttl_seconds=30)
+    worker = _EmbedWorker(queue)
+    worker.start()
+    try:
+        response = _client(queue).post(
+            "/v1/embeddings",
+            json={"model": "other", "input": "ab"},
+        )
+        time.sleep(0.02)
+    finally:
+        worker.stop()
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "model_not_found"
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert worker.embedded == []
+
+
+def test_list_input_preserves_order_and_index():
+    queue = BatchQueue(ttl_seconds=30)
+    worker = _EmbedWorker(queue)
+    worker.start()
+    try:
+        response = _client(queue).post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": ["aa", "bbb"]},
+        )
+    finally:
+        worker.stop()
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["index"] for item in body["data"]] == [0, 1]
+    assert [item["embedding"] for item in body["data"]] == [[0.25, 0.5], [0.25, 0.5]]
+    estimated = estimate_tokens("aa") + estimate_tokens("bbb")
+    assert body["usage"] == {"prompt_tokens": estimated, "total_tokens": estimated}
+    assert worker.embedded == [["aa", "bbb"]]
+
+
+def test_busy_is_openai_429():
+    queue = BatchQueue(ttl_seconds=30, max_requests=1)
+    queue.try_submit(["held"], now=0)
+    response = _client(queue).post(
+        "/v1/embeddings",
+        json={"model": MODEL, "input": "ab"},
+    )
+    assert response.status_code == 429
+    error = response.json()["error"]
+    assert error["code"] == "busy"
+    assert error["message"] == "server busy"
+    assert error["type"] == "server_error"
+    assert queue.pop_batch(now=0)[0].texts == ("held",)
+
+
+def test_expired_request_is_408():
+    queue = BatchQueue(ttl_seconds=30)
+    client = _client(queue)
+    result: dict = {}
+
+    def go() -> None:
+        result["response"] = client.post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": "ab"},
+        )
+
+    thread = threading.Thread(target=go)
+    thread.start()
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline and not queue._waiting:
+        time.sleep(0.005)
+    queue.pop_batch(time.monotonic() + 30)
+    thread.join(timeout=2)
+    assert result["response"].status_code == 408
+    error = result["response"].json()["error"]
+    assert error["type"] == "server_error"
+    assert error["code"] == "timeout"
+
+
+def test_shutting_down_is_503():
+    queue = BatchQueue(ttl_seconds=30)
+    queue.close()
+    response = _client(queue).post(
+        "/v1/embeddings",
+        json={"model": MODEL, "input": "ab"},
+    )
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["type"] == "server_error"
+    assert error["code"] == "shutting_down"
+
+
+def test_empty_and_too_long_are_400():
+    queue = BatchQueue(ttl_seconds=30, max_input_tokens=2)
+    client = _client(queue)
+    empty = client.post("/v1/embeddings", json={"model": MODEL, "input": ""})
+    missing = client.post("/v1/embeddings", json={"model": MODEL})
+    too_long = client.post(
+        "/v1/embeddings",
+        json={"model": MODEL, "input": "abcdefghij"},
+    )
+    assert empty.status_code == 400
+    assert empty.json()["error"]["code"] == "empty_input"
+    assert missing.status_code == 400
+    assert missing.json()["error"]["code"] == "invalid_input"
+    assert too_long.status_code == 400
+    assert too_long.json()["error"]["code"] == "context_length_exceeded"
+    assert too_long.json()["error"]["type"] == "invalid_request_error"
+    assert queue.pop_batch(now=0) == []
