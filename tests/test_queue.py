@@ -1,0 +1,108 @@
+import pytest
+
+from mlx_router.queue import (
+    BatchQueue,
+    Busy,
+    EmptyInput,
+    InputTooLong,
+    RequestExpired,
+    ShuttingDown,
+    estimate_tokens,
+)
+
+
+def test_estimate_tokens():
+    assert estimate_tokens("ab") == 1
+    assert estimate_tokens("abcdefghij") == 3
+    assert estimate_tokens("") == 1
+
+
+def test_busy_does_not_keep_the_request():
+    q = BatchQueue(ttl_seconds=30, max_requests=1, max_tokens=8192)
+    q.try_submit(["hello"], now=0)
+    with pytest.raises(Busy):
+        q.try_submit(["second"], now=0)
+    assert len(q.pop_batch(now=0)) == 1
+    assert q.pop_batch(now=0) == []
+
+
+def test_busy_on_token_budget_does_not_keep_the_request():
+    q = BatchQueue(ttl_seconds=30, max_requests=64, max_tokens=2, max_input_tokens=8)
+    q.try_submit(["abcdefgh"], now=0)  # estimate_tokens == 2
+    with pytest.raises(Busy):
+        q.try_submit(["ab"], now=0)
+    batch = q.pop_batch(now=0)
+    assert [job.texts for job in batch] == [("abcdefgh",)]
+    assert q.pop_batch(now=0) == []
+
+
+def test_ttl_drops_queued_request_only():
+    q = BatchQueue(ttl_seconds=30)
+    stale = q.try_submit(["stale"], now=0)
+    fresh = q.try_submit(["fresh"], now=10)
+    batch = q.pop_batch(now=30)
+    assert [job.texts for job in batch] == [("fresh",)]
+    assert isinstance(stale.future.exception(), RequestExpired)
+    assert not fresh.future.done()
+
+
+def test_inflight_job_is_not_expired_by_later_pop():
+    q = BatchQueue(ttl_seconds=30)
+    job = q.try_submit(["x" * 40], now=0)
+    inflight = q.pop_batch(now=0)
+    assert inflight == [job]
+    assert q.pop_batch(now=120) == []
+    assert not job.future.done()
+
+
+def test_close_fails_waiting_jobs_only():
+    q = BatchQueue(ttl_seconds=30)
+    inflight = q.try_submit(["fly"], now=0)
+    taken = q.pop_batch(now=0)
+    waiting = q.try_submit(["wait"], now=0)
+    q.close()
+    assert taken == [inflight]
+    assert not inflight.future.done()
+    assert isinstance(waiting.future.exception(), ShuttingDown)
+    with pytest.raises(ShuttingDown):
+        q.try_submit(["more"], now=1)
+
+
+def test_input_too_long_and_empty():
+    q = BatchQueue(ttl_seconds=30, max_input_tokens=2, batch_max_tokens=4)
+    with pytest.raises(InputTooLong):
+        q.try_submit(["abcdefghij"], now=0)  # estimate_tokens == 3 > max_input_tokens
+    with pytest.raises(InputTooLong):
+        q.try_submit(["ab", "cd", "ef", "gh", "ij"], now=0)  # token sum 5 > batch_max_tokens 4
+    accepted = q.try_submit(["ab", "cd", "ef"], now=0)  # token sum 3
+    with pytest.raises(EmptyInput):
+        q.try_submit([""], now=0)
+    with pytest.raises(EmptyInput):
+        q.try_submit([], now=0)
+    assert q.pop_batch(now=0) == [accepted]
+
+
+def test_batch_stops_at_max_items_without_dropping_leftovers():
+    q = BatchQueue(ttl_seconds=30, batch_max_items=2)
+    first = q.try_submit(["a"], now=0)
+    second = q.try_submit(["b"], now=0)
+    third = q.try_submit(["c"], now=0)
+    assert q.pop_batch(now=0) == [first, second]
+    assert q.pop_batch(now=0) == [third]
+    assert not third.future.done()
+
+
+def test_batch_stops_at_max_tokens_without_dropping_leftovers():
+    q = BatchQueue(
+        ttl_seconds=30,
+        max_tokens=8192,
+        max_input_tokens=8,
+        batch_max_tokens=2,
+        batch_max_items=16,
+    )
+    first = q.try_submit(["ab"], now=0)  # 1 token
+    second = q.try_submit(["cd"], now=0)  # 1 token
+    third = q.try_submit(["efgh"], now=0)  # 2 tokens, does not fit with the first two
+    assert q.pop_batch(now=0) == [first, second]
+    assert q.pop_batch(now=0) == [third]
+    assert not third.future.done()
