@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 
 from starlette.applications import Starlette
@@ -75,11 +76,13 @@ def create_app(model_id: str, queue: BatchQueue) -> Starlette:
         except ShuttingDown:
             return _error("shutting down", "server_error", "shutting_down", 503)
         try:
-            vectors = job.future.result()
+            vectors = await asyncio.wrap_future(job.future)
         except RequestExpired:
             return _error("request expired", "server_error", "timeout", 408)
         except ShuttingDown:
             return _error("shutting down", "server_error", "shutting_down", 503)
+        except Exception as exc:
+            return _error(str(exc), "server_error", "internal_error", 500)
         estimated = sum(estimate_tokens(text) for text in texts)
         return JSONResponse(
             {

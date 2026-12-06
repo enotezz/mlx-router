@@ -189,6 +189,59 @@ def test_shutting_down_is_503():
     assert error["code"] == "shutting_down"
 
 
+def test_embed_failure_is_openai_500():
+    queue = BatchQueue(ttl_seconds=30)
+
+    def fail_once() -> None:
+        while True:
+            batch = queue.pop_batch(time.monotonic())
+            if batch:
+                batch[0].future.set_exception(RuntimeError("embed failed"))
+                return
+            time.sleep(0.005)
+
+    thread = threading.Thread(target=fail_once, daemon=True)
+    thread.start()
+    response = _client(queue).post(
+        "/v1/embeddings",
+        json={"model": MODEL, "input": "ab"},
+    )
+    thread.join(timeout=2)
+    assert response.status_code == 500
+    assert response.json()["error"] == {
+        "message": "embed failed",
+        "type": "server_error",
+        "code": "internal_error",
+    }
+    assert "Traceback" not in response.text
+
+
+def test_waiting_does_not_block_a_second_request():
+    queue = BatchQueue(ttl_seconds=30, max_requests=2)
+    client = _client(queue)
+    started = threading.Barrier(2)
+    done: list = []
+
+    def go(text: str) -> None:
+        started.wait(timeout=2)
+        done.append(
+            client.post("/v1/embeddings", json={"model": MODEL, "input": text})
+        )
+
+    threads = [threading.Thread(target=go, args=(text,)) for text in ("aa", "bb")]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and len(queue._waiting) < 2:
+        time.sleep(0.005)
+    assert len(queue._waiting) == 2
+    for job in queue.pop_batch(time.monotonic()):
+        job.future.set_result([[0.25, 0.5]] * len(job.texts))
+    for thread in threads:
+        thread.join(timeout=2)
+    assert sorted(response.status_code for response in done) == [200, 200]
+
+
 def test_empty_and_too_long_are_400():
     queue = BatchQueue(ttl_seconds=30, max_input_tokens=2)
     client = _client(queue)
