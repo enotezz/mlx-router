@@ -1,0 +1,40 @@
+from __future__ import annotations
+
+import gc
+from pathlib import Path
+
+
+class Embedder:
+    def __init__(
+        self,
+        model: object,
+        tokenizer: object,
+        mlx_embeddings_module: object,
+        mx_module: object,
+    ) -> None:
+        self._model = model
+        self._tokenizer = tokenizer
+        self._mlx = mlx_embeddings_module
+        self._mx = mx_module
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        outputs = self._mlx.generate(self._model, self._tokenizer, texts)
+        rows = outputs.text_embeds.tolist()
+        if len(rows) != len(texts):
+            raise RuntimeError(f"expected {len(texts)} embeddings, got {len(rows)}")
+        return rows
+
+    def close(self) -> None:
+        self._model = None
+        self._tokenizer = None
+        self._mx.clear_cache()
+        gc.collect()
+
+
+def load_embedder(
+    snapshot_dir: Path,
+    mlx_embeddings_module: object,
+    mx_module: object,
+) -> Embedder:
+    model, tokenizer = mlx_embeddings_module.load(snapshot_dir)
+    return Embedder(model, tokenizer, mlx_embeddings_module, mx_module)

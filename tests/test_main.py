@@ -1,0 +1,155 @@
+import signal
+import threading
+import time
+from pathlib import Path
+
+from mlx_router.cli import Config
+from mlx_router.lock import acquire_instance_lock
+from mlx_router.main import Deps, serve
+from mlx_router.queue import ShuttingDown
+
+
+def _config(tmp_path: Path, max_memory_gb: float = 4.0) -> Config:
+    return Config(
+        mode="embeddings",
+        model="org/model",
+        max_memory_gb=max_memory_gb,
+        ttl_seconds=30.0,
+        port=8081,
+        cache_dir=tmp_path / "cache",
+    )
+
+
+def _home(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+
+def test_second_process_returns_1_without_download(tmp_path, monkeypatch, capsys):
+    _home(monkeypatch, tmp_path)
+    lock_path = tmp_path / ".local" / "state" / "mlx-router" / "instance.lock"
+    held = acquire_instance_lock(lock_path)
+
+    def download(**_kwargs):
+        raise AssertionError("download")
+
+    def serve_http(_app, _host, _port):
+        raise AssertionError("serve")
+
+    class _Boom:
+        def load(self, *_args, **_kwargs):
+            raise AssertionError("mlx load")
+
+    deps = Deps(download, _Boom(), _Boom(), serve_http)
+    try:
+        assert serve(_config(tmp_path), deps) == 1
+    finally:
+        held.close()
+    assert capsys.readouterr().err.strip() == "mlx-router already running"
+
+
+def test_oversized_snapshot_returns_3_without_mlx_load(tmp_path, monkeypatch, capsys):
+    _home(monkeypatch, tmp_path)
+
+    def download(*, repo_id: str, cache_dir: str) -> str:
+        snapshot = Path(cache_dir) / repo_id
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x" * 4096)
+        return str(snapshot)
+
+    def serve_http(_app, _host, _port):
+        raise AssertionError("serve")
+
+    class _Mlx:
+        def load(self, *_args, **_kwargs):
+            raise AssertionError("mlx load")
+
+        def generate(self, *_args, **_kwargs):
+            raise AssertionError("generate")
+
+    class _Mx:
+        def set_memory_limit(self, _nbytes: int) -> None:
+            raise AssertionError("memory limit")
+
+        def set_cache_limit(self, _nbytes: int) -> None:
+            raise AssertionError("cache limit")
+
+        def clear_cache(self) -> None:
+            raise AssertionError("clear")
+
+    deps = Deps(download, _Mlx(), _Mx(), serve_http)
+    assert serve(_config(tmp_path, max_memory_gb=1e-6), deps) == 3
+    assert capsys.readouterr().err.strip() == "weights exceed memory budget"
+
+
+def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
+    _home(monkeypatch, tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    cleared = {"n": 0}
+    limits = {"memory": None, "cache": None}
+
+    def download(*, repo_id: str, cache_dir: str) -> str:
+        snapshot = Path(cache_dir) / "snap"
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x")
+        return str(snapshot)
+
+    class _Outputs:
+        def __init__(self, rows: list[list[float]]) -> None:
+            self.text_embeds = type("E", (), {"tolist": lambda self: rows})()
+
+    class _Mlx:
+        def load(self, snapshot_dir: object) -> tuple[object, object]:
+            assert Path(str(snapshot_dir)).is_dir()
+            return object(), object()
+
+        def generate(self, _model, _tokenizer, texts: list[str]) -> _Outputs:
+            started.set()
+            assert release.wait(timeout=2)
+            return _Outputs([[0.5, 0.25] for _text in texts])
+
+    class _Mx:
+        def set_memory_limit(self, nbytes: int) -> None:
+            limits["memory"] = nbytes
+
+        def set_cache_limit(self, nbytes: int) -> None:
+            limits["cache"] = nbytes
+
+        def clear_cache(self) -> None:
+            cleared["n"] += 1
+
+    captured: dict = {}
+
+    def serve_http(app, host, port):
+        assert host == "127.0.0.1"
+        assert port == 8081
+        assert app is not None
+        queue = captured["queue"]
+        first = queue.try_submit(["inflight"], time.monotonic())
+        assert started.wait(timeout=2)
+        second = queue.try_submit(["waiting"], time.monotonic())
+        handler = signal.getsignal(signal.SIGINT)
+        assert callable(handler)
+        handler(signal.SIGINT, None)
+        assert isinstance(second.future.exception(timeout=1), ShuttingDown)
+        release.set()
+        captured["first"] = first
+
+    deps = Deps(download, _Mlx(), _Mx(), serve_http)
+
+    import mlx_router.main as main_mod
+
+    real_create = main_mod.create_app
+
+    def capture_app(model_id, queue):
+        captured["queue"] = queue
+        return real_create(model_id, queue)
+
+    monkeypatch.setattr(main_mod, "create_app", capture_app)
+    previous = signal.getsignal(signal.SIGINT)
+    assert serve(_config(tmp_path), deps) == 0
+    assert signal.getsignal(signal.SIGINT) is previous
+    assert captured["first"].future.result(timeout=2) == [[0.5, 0.25]]
+    assert cleared["n"] == 1
+    assert limits["memory"] == int(4.0 * 1024**3)
+    assert limits["cache"] == 256 * 1024 * 1024

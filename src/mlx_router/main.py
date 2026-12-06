@@ -1,2 +1,91 @@
-def main() -> None:
-    raise SystemExit(0)
+from __future__ import annotations
+
+import signal
+import sys
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from mlx_router.app import create_app
+from mlx_router.budget import WeightsTooLarge, apply_memory_limits, assert_weights_fit
+from mlx_router.cache import resolve_snapshot
+from mlx_router.cli import Config, parse_args
+from mlx_router.engine import load_embedder
+from mlx_router.lock import InstanceAlreadyRunning, acquire_instance_lock
+from mlx_router.queue import BatchQueue
+from mlx_router.worker import run_worker
+
+_LOCK = Path(".local") / "state" / "mlx-router" / "instance.lock"
+
+
+@dataclass(frozen=True)
+class Deps:
+    download: Callable
+    mlx_embeddings_module: object
+    mx_module: object
+    serve_http: Callable
+
+
+def default_deps() -> Deps:
+    from huggingface_hub import snapshot_download
+    import mlx.core as mx
+    import mlx_embeddings
+
+    def serve_http(app: object, host: str, port: int) -> None:
+        import uvicorn
+
+        uvicorn.run(app, host=host, port=port)
+
+    return Deps(snapshot_download, mlx_embeddings, mx, serve_http)
+
+
+def serve(config: Config, argv_deps: Deps) -> int:
+    lock_path = Path.home() / _LOCK
+    try:
+        lock = acquire_instance_lock(lock_path)
+    except InstanceAlreadyRunning:
+        print("mlx-router already running", file=sys.stderr)
+        return 1
+    try:
+        snapshot = resolve_snapshot(config.model, config.cache_dir, argv_deps.download)
+        try:
+            assert_weights_fit(snapshot, config.max_memory_gb)
+        except WeightsTooLarge:
+            print("weights exceed memory budget", file=sys.stderr)
+            return 3
+        apply_memory_limits(config.max_memory_gb, argv_deps.mx_module)
+        embedder = load_embedder(snapshot, argv_deps.mlx_embeddings_module, argv_deps.mx_module)
+        queue = BatchQueue(ttl_seconds=config.ttl_seconds)
+        app = create_app(config.model, queue)
+        stop = threading.Event()
+        worker = threading.Thread(
+            target=run_worker,
+            args=(queue, embedder, stop),
+            name="mlx-router-worker",
+            daemon=False,
+        )
+        worker.start()
+
+        def _on_sigint(_signum: int, _frame: object) -> None:
+            stop.set()
+            queue.close()
+
+        previous = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _on_sigint)
+        try:
+            argv_deps.serve_http(app, "127.0.0.1", config.port)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+            stop.set()
+            queue.close()
+            worker.join()
+            embedder.close()
+        return 0
+    finally:
+        lock.close()
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    raise SystemExit(serve(parse_args(args), default_deps()))
