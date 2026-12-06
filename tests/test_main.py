@@ -4,10 +4,11 @@ import time
 from pathlib import Path
 
 import pytest
+import uvicorn
 
 from mlx_router.cli import Config
 from mlx_router.lock import acquire_instance_lock
-from mlx_router.main import Deps, serve
+from mlx_router.main import Deps, EmbeddingServer, serve
 from mlx_router.queue import ShuttingDown
 
 
@@ -130,9 +131,9 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
         first = queue.try_submit(["inflight"], time.monotonic())
         assert started.wait(timeout=2)
         second = queue.try_submit(["waiting"], time.monotonic())
-        handler = signal.getsignal(signal.SIGINT)
-        assert callable(handler)
-        handler(signal.SIGINT, None)
+        server = EmbeddingServer(uvicorn.Config(app, host=host, port=port))
+        server.handle_exit(signal.SIGINT, None)
+        assert server.should_exit is True
         assert isinstance(second.future.exception(timeout=1), ShuttingDown)
         release.set()
         captured["first"] = first
@@ -186,19 +187,7 @@ def test_failure_after_start_closes_embedder_and_joins(tmp_path, monkeypatch):
             cleared["n"] += 1
 
     def serve_http(_app, _host, _port):
-        raise AssertionError("serve")
-
-    real_signal = signal.signal
-    calls = {"n": 0}
-
-    def fail_install(signum, handler):
-        if signum == signal.SIGINT:
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise RuntimeError("signal install failed")
-        return real_signal(signum, handler)
-
-    monkeypatch.setattr(signal, "signal", fail_install)
+        raise RuntimeError("serve failed")
 
     import mlx_router.main as main_mod
 
@@ -209,7 +198,7 @@ def test_failure_after_start_closes_embedder_and_joins(tmp_path, monkeypatch):
 
     monkeypatch.setattr(main_mod.threading, "Thread", _TrackingThread)
     deps = Deps(download, _Mlx(), _Mx(), serve_http)
-    with pytest.raises(RuntimeError, match="signal install failed"):
+    with pytest.raises(RuntimeError, match="serve failed"):
         serve(_config(tmp_path), deps)
     assert cleared["n"] == 1
     assert len(joined) == 1

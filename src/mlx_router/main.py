@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import signal
 import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+import uvicorn
 
 from mlx_router.app import create_app
 from mlx_router.budget import WeightsTooLarge, apply_memory_limits, assert_weights_fit
@@ -17,6 +18,16 @@ from mlx_router.queue import BatchQueue
 from mlx_router.worker import run_worker
 
 _LOCK = Path(".local") / "state" / "mlx-router" / "instance.lock"
+
+
+class EmbeddingServer(uvicorn.Server):
+    """Handler uvicorn installs inside serve; a signal set before run is replaced."""
+
+    def handle_exit(self, sig: int, frame: object) -> None:
+        app = self.config.app
+        app.state.mlx_stop.set()
+        app.state.mlx_queue.close()
+        super().handle_exit(sig, frame)
 
 
 @dataclass(frozen=True)
@@ -33,9 +44,7 @@ def default_deps() -> Deps:
     import mlx_embeddings
 
     def serve_http(app: object, host: str, port: int) -> None:
-        import uvicorn
-
-        uvicorn.run(app, host=host, port=port)
+        EmbeddingServer(uvicorn.Config(app, host=host, port=port)).run()
 
     return Deps(snapshot_download, mlx_embeddings, mx, serve_http)
 
@@ -59,12 +68,12 @@ def serve(config: Config, argv_deps: Deps) -> int:
         queue: BatchQueue | None = None
         worker: threading.Thread | None = None
         started = False
-        installed = False
-        previous = None
         stop = threading.Event()
         try:
             queue = BatchQueue(ttl_seconds=config.ttl_seconds)
             app = create_app(config.model, queue)
+            app.state.mlx_stop = stop
+            app.state.mlx_queue = queue
             worker = threading.Thread(
                 target=run_worker,
                 args=(queue, embedder, stop),
@@ -73,19 +82,9 @@ def serve(config: Config, argv_deps: Deps) -> int:
             )
             worker.start()
             started = True
-
-            def _on_sigint(_signum: int, _frame: object) -> None:
-                stop.set()
-                queue.close()
-
-            previous = signal.getsignal(signal.SIGINT)
-            signal.signal(signal.SIGINT, _on_sigint)
-            installed = True
             argv_deps.serve_http(app, "127.0.0.1", config.port)
             return 0
         finally:
-            if installed:
-                signal.signal(signal.SIGINT, previous)
             stop.set()
             if queue is not None:
                 queue.close()
