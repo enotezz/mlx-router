@@ -1,4 +1,4 @@
-"""CPU and GPU sampling sidecar: runs powermetrics until the router pid is gone."""
+"""CPU and GPU sampling sidecar: streams powermetrics until the router pid is gone."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import plistlib
 import re
 import subprocess
 import sys
+import threading
 import time
 import xml.parsers.expat
 from collections.abc import Callable
@@ -20,6 +21,11 @@ TAIL_SECONDS = 30.0
 POLL_SECONDS = 1.0
 START_GRACE_SECONDS = 0.5
 STOP_GRACE_SECONDS = 5.0
+READ_BYTES = 65536
+# One sample is tens of KB; a longer open tail is output that is not samples.
+TAIL_LIMIT_BYTES = 16 * 1024 * 1024
+_SAMPLES_KEY = b"<key>samples</key>"
+_ARRAY_OPEN = b"<array>"
 
 
 def _field(mapping: object, key: str) -> object:
@@ -73,11 +79,12 @@ def powermetrics_argv() -> list[str]:
     ]
 
 
-def launch_powermetrics(plist_path: Path) -> subprocess.Popen | None:
-    plist_path.parent.mkdir(parents=True, exist_ok=True)
+def launch_powermetrics() -> subprocess.Popen | None:
+    """Start powermetrics with its plist on a pipe; the supervisor reads that stream."""
     try:
-        with open(plist_path, "wb") as handle:
-            process = subprocess.Popen(powermetrics_argv(), stdin=subprocess.DEVNULL, stdout=handle)
+        process = subprocess.Popen(
+            powermetrics_argv(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
+        )
     except OSError as exc:
         print(f"resource sampling did not start: {exc}", file=sys.stderr)
         return None
@@ -111,63 +118,103 @@ def _stop(process: subprocess.Popen) -> None:
         process.wait()
 
 
-def _complete_sample_dicts(data: bytes) -> list[dict]:
-    """Read the samples of a plist powermetrics was still writing when it was stopped."""
-    try:
-        return plistlib.loads(data).get("samples", [])
-    except (ValueError, xml.parsers.expat.ExpatError, IndexError):
-        pass
-    start = data.find(b"<key>samples</key>")
-    if start == -1:
-        return []
-    start = data.find(b"<array>", start)
-    if start == -1:
-        return []
-    start += len(b"<array>")
-    samples: list[dict] = []
-    depth = 0
-    for tag in re.finditer(rb"<(/?)dict\b[^>]*>", data[start:]):
-        if tag.group(1):
-            depth -= 1
-            if depth == 0:
-                chunk = data[start : start + tag.end()]
-                try:
-                    samples.append(plistlib.loads(_PLIST_HEAD + chunk + _PLIST_TAIL))
-                except (ValueError, xml.parsers.expat.ExpatError, IndexError):
-                    pass
-        else:
-            depth += 1
-    return samples
-
-
 _PLIST_HEAD = b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">\n'
 _PLIST_TAIL = b"\n</plist>"
+_DICT_TAG = re.compile(rb"<(/?)dict\b[^>]*>")
 
 
-def _convert(plist_path: Path, jsonl_path: Path, pid: int) -> None:
-    if not plist_path.exists():
+class _SampleReader:
+    """Cut powermetrics' never-closed plist stream into whole samples.
+
+    Only the open sample is retained, so memory does not grow with the run.
+    """
+
+    def __init__(self) -> None:
+        self._tail = b""
+        self._in_samples = False
+        self._depth = 0
+        self._scanned = 0
+
+    def feed(self, data: bytes) -> list[dict]:
+        tail = self._tail + data
+        if not self._in_samples:
+            key = tail.find(_SAMPLES_KEY)
+            if key == -1:
+                # The key may be split across reads; keep what could be its start.
+                tail = tail[-(len(_SAMPLES_KEY) - 1) :]
+            else:
+                array = tail.find(_ARRAY_OPEN, key)
+                if array != -1:
+                    array += len(_ARRAY_OPEN)
+                    tail = tail[array:]
+                    self._in_samples = True
+                    self._scanned = 0
+        samples: list[dict] = []
+        consumed = 0
+        # Tags before _scanned are already counted; the rest may hold a tag split by a read.
+        last: tuple[int, int] | None = None
+        for tag in _DICT_TAG.finditer(tail, self._scanned):
+            end = tag.end()
+            if tag.group(1):
+                self._depth -= 1
+                if self._depth == 0:
+                    try:
+                        chunk = _PLIST_HEAD + tail[consumed:end] + _PLIST_TAIL
+                        samples.append(plistlib.loads(chunk))
+                    except (ValueError, xml.parsers.expat.ExpatError, IndexError):
+                        pass
+                    consumed = end
+            else:
+                self._depth += 1
+            last = (end, self._depth)
+        tail = tail[consumed:]
+        self._scanned = last[0] - consumed if last else 0
+        if len(tail) > TAIL_LIMIT_BYTES:
+            tail = b""
+            self._in_samples = False
+            self._depth = 0
+            self._scanned = 0
+        self._tail = tail
+        return samples
+
+
+def _pump(process: subprocess.Popen, jsonl_path: Path, pid: int) -> None:
+    """Reader thread: append each sample as soon as powermetrics has finished it."""
+    if process.stdout is None:
         return
-    samples = _complete_sample_dicts(plist_path.read_bytes())
-    for sample in samples:
-        append_jsonl(jsonl_path, sample_fields(sample, pid))
+    reader = _SampleReader()
+    while True:
+        try:
+            data = process.stdout.read1(READ_BYTES)
+        except (OSError, ValueError):
+            return
+        if not data:
+            return
+        for sample in reader.feed(data):
+            try:
+                append_jsonl(jsonl_path, sample_fields(sample, pid))
+            except Exception as exc:
+                print(f"analytics append failed: {exc}", file=sys.stderr)
 
 
-def supervise(
-    pid: int,
-    plist_path: Path,
-    jsonl_path: Path,
-    sleep: Callable[[float], None] = time.sleep,
-) -> None:
-    process = launch_powermetrics(plist_path)
+def supervise(pid: int, jsonl_path: Path, sleep: Callable[[float], None] = time.sleep) -> None:
+    process = launch_powermetrics()
     if process is None:
         return
+    pump = threading.Thread(target=_pump, args=(process, jsonl_path, pid), daemon=True)
+    pump.start()
     try:
         while _alive(pid):
+            code = process.poll()
+            if code is not None:
+                print(f"resource sampling stopped: exit code {code}", file=sys.stderr)
+                break
             sleep(POLL_SECONDS)
-        sleep(TAIL_SECONDS)
+        else:
+            sleep(TAIL_SECONDS)
     finally:
         _stop(process)
-        _convert(plist_path, jsonl_path, pid)
+        pump.join(timeout=STOP_GRACE_SECONDS)
 
 
 def start_sidecar(
@@ -175,7 +222,6 @@ def start_sidecar(
 ) -> subprocess.Popen | None:
     directory = package_dir(project, model, root)
     jsonl_path = directory / "resources.jsonl"
-    plist_path = directory / "resources.plist"
     append_jsonl(
         jsonl_path,
         {
@@ -200,8 +246,6 @@ def start_sidecar(
             "supervise",
             "--pid",
             str(pid),
-            "--plist",
-            str(plist_path),
             "--jsonl",
             str(jsonl_path),
         ],
@@ -214,10 +258,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m mlx_router.resources")
     parser.add_argument("command", choices=("supervise",))
     parser.add_argument("--pid", type=int, required=True)
-    parser.add_argument("--plist", type=Path, required=True)
     parser.add_argument("--jsonl", type=Path, required=True)
     args = parser.parse_args(argv)
-    supervise(args.pid, args.plist, args.jsonl)
+    supervise(args.pid, args.jsonl)
 
 
 if __name__ == "__main__":

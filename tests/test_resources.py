@@ -1,9 +1,12 @@
+import io
 import json
 import plistlib
+import subprocess
 import sys
 from pathlib import Path
 
 import mlx_router.main as main_mod
+from mlx_router import resources
 from mlx_router.analytics import MetalSampler, package_dir
 from mlx_router.cli import Config
 from mlx_router.main import Deps, serve
@@ -87,11 +90,14 @@ def _sample(pid: int, cpu: int) -> dict:
 
 
 class _Proc:
-    """Stands in for the powermetrics process; terminate() leaves the plist behind."""
+    """Stands in for powermetrics: its stdout is a pipe that ends at the last sample."""
 
-    def __init__(self, plist_path: Path, data: bytes | None) -> None:
-        self._plist_path = plist_path
-        self._data = data
+    def __init__(self, data: bytes | None = None, chunk: int | None = None) -> None:
+        stream = io.BytesIO(data or b"")
+        if chunk is not None:
+            original = stream.read1
+            stream.read1 = lambda size: original(min(size, chunk))
+        self.stdout = stream
         self.calls: list[str] = []
         self.poll_result: int | None = None
 
@@ -100,8 +106,6 @@ class _Proc:
 
     def terminate(self) -> None:
         self.calls.append("terminate")
-        if self._data is not None:
-            self._plist_path.write_bytes(self._data)
 
     def wait(self, timeout=None) -> int:
         self.calls.append("wait")
@@ -109,45 +113,55 @@ class _Proc:
         return 0
 
 
-def _supervise_with_fake_powermetrics(monkeypatch, tmp_path: Path, alive: list[bool], data):
-    plist_path = tmp_path / "sample.plist"
-    process = _Proc(plist_path, data)
+def _plist(*samples: dict) -> bytes:
+    return plistlib.dumps({"samples": list(samples)})
+
+
+def _sample(pid: int, cpu: int) -> dict:
+    return {
+        "elapsed_ns": 1_000_000_000,
+        "processor": {"cpu_energy": cpu, "gpu_energy": 3, "combined_power": 1.5},
+        "thermal_pressure": "Nominal",
+        "gpu": {"freq_hz": 714.8, "idle_ratio": 0.98},
+        "tasks": [{"pid": 7, "cputime_ms_per_s": 1}, {"pid": pid, "cputime_ms_per_s": 9}],
+    }
+
+
+def _supervise_with_fake_powermetrics(
+    monkeypatch, tmp_path: Path, alive: list[bool], data, process=None
+):
+    process = process or _Proc(data)
     argvs: list[list[str]] = []
 
     def popen(argv, **kwargs):
         argvs.append(list(argv))
-        assert Path(kwargs["stdout"].name) == plist_path
+        assert kwargs["stdout"] == subprocess.PIPE
         return process
 
     monkeypatch.setattr("mlx_router.resources.subprocess.Popen", popen)
     monkeypatch.setattr("mlx_router.resources._alive", lambda _pid: bool(alive) and alive.pop(0))
     slept: list[float] = []
-    supervise(999999, plist_path, tmp_path / "resources.jsonl", sleep=slept.append)
     jsonl = tmp_path / "resources.jsonl"
+    supervise(999999, jsonl, sleep=slept.append)
     rows = [json.loads(line) for line in jsonl.read_text().splitlines()] if jsonl.exists() else []
     return argvs, process.calls, slept, rows
 
 
 def test_supervise_tails_30_seconds_when_the_parent_is_already_gone(tmp_path, monkeypatch):
     # The brief's test calls supervise unmocked, which would run sudo; the tail is what it checks.
-    process = _Proc(tmp_path / "sample.plist", None)
+    process = _Proc()
     monkeypatch.setattr("mlx_router.resources.subprocess.Popen", lambda _argv, **_kw: process)
     slept: list[float] = []
-    supervise(
-        pid=999999,
-        plist_path=tmp_path / "sample.plist",
-        jsonl_path=tmp_path / "resources.jsonl",
-        sleep=slept.append,
-    )
+    supervise(pid=999999, jsonl_path=tmp_path / "resources.jsonl", sleep=slept.append)
     assert slept == [30.0]
     assert process.calls == ["terminate", "wait"]
     assert not (tmp_path / "resources.jsonl").exists()
 
 
 def test_supervise_without_powermetrics_does_not_sleep_or_write(tmp_path, monkeypatch):
-    monkeypatch.setattr("mlx_router.resources.launch_powermetrics", lambda _path: None)
+    monkeypatch.setattr("mlx_router.resources.launch_powermetrics", lambda: None)
     slept: list[float] = []
-    supervise(999999, tmp_path / "s.plist", tmp_path / "r.jsonl", sleep=slept.append)
+    supervise(999999, tmp_path / "r.jsonl", sleep=slept.append)
     assert slept == []
     assert not (tmp_path / "r.jsonl").exists()
 
@@ -181,6 +195,68 @@ def test_supervise_converts_a_truncated_plist(tmp_path, monkeypatch):
         monkeypatch, tmp_path, [], data[:cut] + b"\n\t\t<dict><key>elapsed_ns</key>"
     )
     assert [row["cpu_energy_mj"] for row in rows] == [10]
+    assert not (tmp_path / "sample.plist").exists()
+
+
+def test_supervise_appends_samples_as_they_arrive_over_short_reads(tmp_path, monkeypatch):
+    data = _plist(_sample(999999, 10), _sample(999999, 20))
+    # 100 bytes a read splits tags and keys across reads.
+    _argvs, _calls, slept, rows = _supervise_with_fake_powermetrics(
+        monkeypatch, tmp_path, [True], data, process=_Proc(data, chunk=100)
+    )
+    assert slept == [1.0, 30.0]
+    assert [row["cpu_energy_mj"] for row in rows] == [10, 20]
+    assert [row["process_cpu_ms_per_s"] for row in rows] == [9, 9]
+
+
+def test_supervise_skips_an_unparseable_sample(tmp_path, monkeypatch):
+    def body(sample: dict) -> bytes:
+        dumped = _plist(sample)
+        return dumped[dumped.index(b"<array>") + len(b"<array>") : dumped.rindex(b"</array>")]
+
+    broken = b"\n\t\t<dict>\n\t\t\t<key>elapsed_ns</key>\n\t\t\t<bogus/>\n\t\t</dict>"
+    header = b'<?xml version="1.0"?><plist version="1.0"><dict><key>samples</key><array>'
+    data = header + body(_sample(999999, 10)) + broken + body(_sample(999999, 30))
+    _argvs, _calls, _slept, rows = _supervise_with_fake_powermetrics(
+        monkeypatch, tmp_path, [], data
+    )
+    assert [row["cpu_energy_mj"] for row in rows] == [10, 30]
+
+
+def test_supervise_keeps_sampling_after_a_failed_append(tmp_path, monkeypatch, capsys):
+    real = resources.append_jsonl
+    failed: list[str] = []
+
+    def append(path, record):
+        if record["cpu_energy_mj"] == 10:
+            failed.append("once")
+            raise OSError("disk")
+        real(path, record)
+
+    monkeypatch.setattr(resources, "append_jsonl", append)
+    _argvs, _calls, _slept, rows = _supervise_with_fake_powermetrics(
+        monkeypatch, tmp_path, [True], _plist(_sample(999999, 10), _sample(999999, 20))
+    )
+    assert failed == ["once"]
+    assert [row["cpu_energy_mj"] for row in rows] == [20]
+    assert "analytics append failed: disk" in capsys.readouterr().err
+
+
+def test_supervise_reports_powermetrics_dying_after_start(tmp_path, monkeypatch, capsys):
+    # It is running when the start grace window ends, then dies with this code.
+    process = _Proc(_plist(_sample(999999, 10)))
+    process.poll_result = 3
+    monkeypatch.setattr(resources, "launch_powermetrics", lambda: process)
+    monkeypatch.setattr(resources, "_alive", lambda _pid: True)
+    slept: list[float] = []
+    jsonl = tmp_path / "resources.jsonl"
+    supervise(999999, jsonl, sleep=slept.append)
+    calls = process.calls
+    rows = [json.loads(line) for line in jsonl.read_text().splitlines()]
+    assert slept == []
+    assert calls == ["wait"]
+    assert [row["cpu_energy_mj"] for row in rows] == [10]
+    assert "resource sampling stopped: exit code 3" in capsys.readouterr().err
 
 
 def test_start_sidecar_writes_the_header_then_spawns_a_session(tmp_path, monkeypatch):
@@ -202,7 +278,8 @@ def test_start_sidecar_writes_the_header_then_spawns_a_session(tmp_path, monkeyp
     assert argv[:4] == [sys.executable, "-m", "mlx_router.resources", "supervise"]
     assert kwargs["start_new_session"] is True
     assert argv[argv.index("--pid") + 1] == "4242"
-    assert Path(argv[argv.index("--plist") + 1]) == directory / "resources.plist"
+    assert "--plist" not in argv
+    assert not (directory / "resources.plist").exists()
     assert Path(argv[argv.index("--jsonl") + 1]) == jsonl
     assert jsonl.read_text().splitlines() == [
         json.dumps(
@@ -220,8 +297,8 @@ def test_start_sidecar_writes_the_header_then_spawns_a_session(tmp_path, monkeyp
 def test_supervise_command_line(tmp_path, monkeypatch):
     called: dict = {}
 
-    def fake(pid, plist_path, jsonl_path):
-        called.update(pid=pid, plist=plist_path, jsonl=jsonl_path)
+    def fake(pid, jsonl_path):
+        called.update(pid=pid, jsonl=jsonl_path)
 
     monkeypatch.setattr("mlx_router.resources.supervise", fake)
     resources_main(
@@ -229,30 +306,26 @@ def test_supervise_command_line(tmp_path, monkeypatch):
             "supervise",
             "--pid",
             "17",
-            "--plist",
-            str(tmp_path / "s.plist"),
             "--jsonl",
             str(tmp_path / "r.jsonl"),
         ]
     )
-    assert called == {"pid": 17, "plist": tmp_path / "s.plist", "jsonl": tmp_path / "r.jsonl"}
+    assert called == {"pid": 17, "jsonl": tmp_path / "r.jsonl"}
 
 
-def test_launch_powermetrics_writes_the_plist_to_the_requested_file(tmp_path, monkeypatch):
+def test_launch_powermetrics_pipes_powermetrics_stdout(tmp_path, monkeypatch):
     captured: dict = {}
-    process = _Proc(tmp_path / "out.plist", None)
+    process = _Proc()
 
     def popen(argv, **kwargs):
         captured["argv"] = list(argv)
-        captured["file"] = Path(kwargs["stdout"].name)
+        captured["stdout"] = kwargs["stdout"]
         return process
 
     monkeypatch.setattr("mlx_router.resources.subprocess.Popen", popen)
-    target = tmp_path / "nested" / "out.plist"
-    assert launch_powermetrics(target) is process
+    assert launch_powermetrics() is process
     assert captured["argv"] == powermetrics_argv()
-    assert captured["file"] == target
-    assert target.exists()
+    assert captured["stdout"] == subprocess.PIPE
 
 
 def test_sudo_failure_is_reported(monkeypatch, capsys):
@@ -264,7 +337,7 @@ def test_sudo_failure_is_reported(monkeypatch, capsys):
         "mlx_router.resources.subprocess.Popen",
         lambda argv, **_kwargs: _Proc(),
     )
-    assert launch_powermetrics(Path("/tmp/out.plist")) is None
+    assert launch_powermetrics() is None
     assert "resource sampling did not start" in capsys.readouterr().err
 
 
