@@ -28,6 +28,8 @@ mlx-router --mode embeddings \
 
 The process binds to `127.0.0.1`. `--cache-dir` defaults to `~/.cache/huggingface`, which is this process's cache root: repos are stored directly under that directory, not under `~/.cache/huggingface/hub`. Reusing an existing hub cache means `--cache-dir ~/.cache/huggingface/hub`. A second process exits instead of loading another snapshot.
 
+The SocratiCode input driver is off unless both `--driver socraticode` and `--query-task` are set. When enabled, queries become `Instruct: {sentence}\nQuery:{text}` and documents lose only the `search_document: ` prefix. A collection built without the driver does not match queries served with it.
+
 ## API
 
 `GET /v1/models` returns the loaded model.

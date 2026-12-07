@@ -15,10 +15,15 @@ def adapt_socraticode(text: str, task: str) -> str:
 
 
 def adapter_for(driver: str | None, query_task: str | None) -> Callable[[str], str] | None:
-    if driver != "socraticode":
+    if driver is None:
         return None
+    if driver != "socraticode":
+        raise ValueError(f"unknown driver: {driver!r}")
+    if query_task is None or not query_task.strip():
+        raise ValueError("query_task must be non-empty")
+    task = query_task
 
     def adapt(text: str) -> str:
-        return adapt_socraticode(text, query_task or "")
+        return adapt_socraticode(text, task)
 
     return adapt

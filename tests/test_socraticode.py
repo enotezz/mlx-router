@@ -1,4 +1,6 @@
-from mlx_router.socraticode import adapt_socraticode
+import pytest
+
+from mlx_router.socraticode import adapt_socraticode, adapter_for
 
 TASK = "Given a code search query, retrieve relevant code snippets that answer the query"
 
@@ -31,9 +33,22 @@ def test_other_strings_pass_through():
 
 
 def test_adapter_for_is_off_without_a_driver():
-    from mlx_router.socraticode import adapter_for
-
     assert adapter_for(None, None) is None
+    assert adapter_for(None, TASK) is None
     adapt = adapter_for("socraticode", TASK)
     assert adapt is not None
     assert adapt("search_query: split") == f"Instruct: {TASK}\nQuery:split"
+
+
+def test_adapter_for_keeps_spaces_and_rejects_bad_arguments():
+    spaced = adapter_for("socraticode", "  code  ")
+    assert spaced is not None
+    assert spaced("search_query: x") == "Instruct:   code  \nQuery:x"
+
+    for bad_task in (None, "", "   "):
+        with pytest.raises(ValueError):
+            adapter_for("socraticode", bad_task)
+
+    for bad_driver in ("other", ""):
+        with pytest.raises(ValueError):
+            adapter_for(bad_driver, TASK)

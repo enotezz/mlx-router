@@ -608,3 +608,22 @@ def test_rewrite_over_the_input_cap_is_context_length_exceeded():
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "context_length_exceeded"
     assert queue.pop_batch(now=0) == []
+
+
+def test_without_driver_leaves_prefixed_input_unchanged():
+    queue = BatchQueue(ttl_seconds=30)
+    embedder = _Texts()
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop), daemon=True)
+    thread.start()
+    client = TestClient(create_app(MODEL, queue))
+    try:
+        response = client.post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": "search_query: x"},
+        )
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+    assert response.status_code == 200
+    assert embedder.texts == ["search_query: x"]

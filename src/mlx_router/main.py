@@ -117,13 +117,7 @@ def serve(config: Config, deps: Deps) -> int:
                     config.max_queue_tokens,
                 ),
             )
-            adapter = adapter_for(config.driver, config.query_task)
-            # test_main patches create_app with a two-argument capture, so the no-driver
-            # path keeps the two-argument call
-            if adapter is None:
-                app = create_app(config.model, queue)
-            else:
-                app = create_app(config.model, queue, adapter)
+            app = create_app(config.model, queue, adapter_for(config.driver, config.query_task))
             app.state.mlx_stop = stop
             app.state.mlx_force = force
             app.state.mlx_queue = queue
