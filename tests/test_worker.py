@@ -8,14 +8,14 @@ from mlx_router.worker import run_worker
 
 class _Embedder:
     def __init__(self) -> None:
-        self.calls: list[list[str]] = []
+        self.calls: list[list[list[int]]] = []
 
-    def count_tokens(self, text: str) -> int:
-        return 1
+    def tokenize(self, texts: list[str]) -> list[list[int]]:
+        return [[1] for _text in texts]
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
-        self.calls.append(list(texts))
-        return [[float(index)] for index, _text in enumerate(texts)]
+    def embed(self, ids: list[list[int]]) -> list[list[float]]:
+        self.calls.append([list(row) for row in ids])
+        return [[float(index)] for index, _row in enumerate(ids)]
 
     max_length = 2048
 
@@ -32,7 +32,7 @@ def test_worker_embeds_one_batch_then_stops():
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline and not embedder.calls:
         time.sleep(0.005)
-    assert embedder.calls == [["aa", "bb", "cc"]]
+    assert embedder.calls == [[[1], [1], [1]]]
     stop.set()
     thread.join(timeout=2)
     assert first.future.result(timeout=1) == [[0.0], [1.0]]
@@ -49,13 +49,13 @@ def test_stop_fails_the_next_batch():
     release = threading.Event()
 
     class _Block:
-        def count_tokens(self, text: str) -> int:
-            return 1
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
 
-        def embed(self, texts: list[str]) -> list[list[float]]:
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
             started.set()
             assert release.wait(timeout=2)
-            return [[1.0]]
+            return [[1.0] for _row in ids]
 
         max_length = 2048
 
@@ -84,7 +84,7 @@ def test_cancelled_job_does_not_fail_its_sibling():
     assert sibling.future.result(timeout=2) == [[0.0]]
     stop.set()
     thread.join(timeout=2)
-    assert embedder.calls == [["bb"]]
+    assert embedder.calls == [[[1]]]
 
 
 def test_one_bad_job_does_not_fail_its_sibling():
@@ -94,13 +94,13 @@ def test_one_bad_job_does_not_fail_its_sibling():
     bad = queue.try_submit(["bad"], now=now)
 
     class _Flaky:
-        def count_tokens(self, text: str) -> int:
-            return 1
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[2] if text == "bad" else [1] for text in texts]
 
-        def embed(self, texts: list[str]) -> list[list[float]]:
-            if len(texts) > 1 or "bad" in texts:
+        def embed(self, batch: list[list[int]]) -> list[list[float]]:
+            if len(batch) > 1 or any(row == [2] for row in batch):
                 raise RuntimeError("bad row")
-            return [[1.0]]
+            return [[1.0] for _row in batch]
 
         max_length = 2048
 
@@ -121,14 +121,14 @@ def test_overlong_tokenizer_text_skips_the_forward():
 
     class _Count:
         def __init__(self) -> None:
-            self.calls: list[list[str]] = []
+            self.calls: list[list[list[int]]] = []
 
-        def count_tokens(self, text: str) -> int:
-            return 3000 if text == "long" else 1
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[0] * 3000 if text == "long" else [1] for text in texts]
 
-        def embed(self, texts: list[str]) -> list[list[float]]:
-            self.calls.append(list(texts))
-            return [[0.5]] * len(texts)
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            self.calls.append([list(row) for row in ids])
+            return [[0.5] for _row in ids]
 
         max_length = 2048
 
@@ -140,7 +140,7 @@ def test_overlong_tokenizer_text_skips_the_forward():
     assert isinstance(long.future.exception(timeout=1), InputTooLong)
     stop.set()
     thread.join(timeout=2)
-    assert embedder.calls == [["ab"]]
+    assert embedder.calls == [[[1]]]
 
 
 def test_tokenizer_error_fails_only_that_job():
@@ -151,16 +151,16 @@ def test_tokenizer_error_fails_only_that_job():
 
     class _Count:
         def __init__(self) -> None:
-            self.calls: list[list[str]] = []
+            self.calls: list[list[list[int]]] = []
 
-        def count_tokens(self, text: str) -> int:
-            if text == "bad":
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            if "bad" in texts:
                 raise RuntimeError("tokenize")
-            return 1
+            return [[1] for _text in texts]
 
-        def embed(self, texts: list[str]) -> list[list[float]]:
-            self.calls.append(list(texts))
-            return [[0.5]] * len(texts)
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            self.calls.append([list(row) for row in ids])
+            return [[0.5] for _row in ids]
 
         max_length = 2048
 
@@ -172,7 +172,41 @@ def test_tokenizer_error_fails_only_that_job():
     assert str(bad.future.exception(timeout=1)) == "tokenize"
     stop.set()
     thread.join(timeout=2)
-    assert embedder.calls == [["ab"]]
+    assert embedder.calls == [[[1]]]
+    assert not thread.is_alive()
+
+
+def test_retry_embeds_stored_ids_without_tokenizing_again():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    now = time.monotonic()
+    first = queue.try_submit(["aa"], now=now)
+    second = queue.try_submit(["bb"], now=now)
+    tokenize_calls: list[list[str]] = []
+    embed_calls: list[list[list[int]]] = []
+
+    class _Retry:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            tokenize_calls.append(list(texts))
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            recorded = [list(row) for row in ids]
+            embed_calls.append(recorded)
+            if len(embed_calls) == 1:
+                raise RuntimeError("batch")
+            return [[1.0] for _row in recorded]
+
+        max_length = 2048
+
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, _Retry(), stop))
+    thread.start()
+    assert first.future.result(timeout=2) == [[1.0]]
+    assert second.future.result(timeout=2) == [[1.0]]
+    stop.set()
+    thread.join(timeout=2)
+    assert tokenize_calls == [["aa"], ["bb"]]
+    assert embed_calls[1:] == [[[1]], [[1]]]
     assert not thread.is_alive()
 
 

@@ -13,14 +13,14 @@ MODEL = "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
 
 class _RecordingEmbedder:
     def __init__(self) -> None:
-        self.calls: list[list[str]] = []
+        self.calls: list[list[list[int]]] = []
 
-    def count_tokens(self, text: str) -> int:
-        return 1
+    def tokenize(self, texts: list[str]) -> list[list[int]]:
+        return [[1] for _text in texts]
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
-        self.calls.append(list(texts))
-        return [[0.25, 0.5]] * len(texts)
+    def embed(self, ids: list[list[int]]) -> list[list[float]]:
+        self.calls.append([list(row) for row in ids])
+        return [[0.25, 0.5] for _row in ids]
 
     max_length = 2048
 
@@ -67,7 +67,7 @@ def test_string_input_is_one_embedding():
     assert body["data"][0]["index"] == 0
     assert body["data"][0]["embedding"] == [0.25, 0.5]
     assert body["usage"] == {"prompt_tokens": 1, "total_tokens": 1}
-    assert embedder.calls == [["ab"]]
+    assert embedder.calls == [[[1]]]
 
 
 def test_token_id_input_is_rejected():
@@ -133,7 +133,7 @@ def test_list_input_preserves_order_and_index():
     assert [item["embedding"] for item in body["data"]] == [[0.25, 0.5], [0.25, 0.5]]
     estimated = estimate_tokens("aa") + estimate_tokens("bbb")
     assert body["usage"] == {"prompt_tokens": estimated, "total_tokens": estimated}
-    assert embedder.calls == [["aa", "bbb"]]
+    assert embedder.calls == [[[1], [1]]]
 
 
 def test_busy_is_openai_429():
@@ -299,7 +299,7 @@ def test_input_list_over_batch_cap_is_split_in_order():
     body = response.json()
     assert [item["index"] for item in body["data"]] == [0, 1, 2, 3, 4]
     assert [item["embedding"] for item in body["data"]] == [[0.25, 0.5]] * 5
-    assert embedder.calls == [["ab", "cd", "ef", "gh"], ["ij"]]
+    assert embedder.calls == [[[1], [1], [1], [1]], [[1]]]
     assert queue.pop_batch(now=0) == []
 
 
@@ -315,7 +315,7 @@ def test_item_cap_splits_three_texts_into_two_and_one():
         stop.set()
         thread.join(timeout=2)
     assert response.status_code == 200
-    assert embedder.calls == [["a", "b"], ["c"]]
+    assert embedder.calls == [[[1], [1]], [[1]]]
     indexes = [item["index"] for item in response.json()["data"]]
     assert indexes == [0, 1, 2]
 
@@ -325,14 +325,14 @@ def test_tokenizer_long_text_is_400_and_not_embedded():
 
     class _Count:
         def __init__(self) -> None:
-            self.calls: list[list[str]] = []
+            self.calls: list[list[list[int]]] = []
 
-        def count_tokens(self, text: str) -> int:
-            return 3000 if text == "long" else 1
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[0] * 3000 if text == "long" else [1] for text in texts]
 
-        def embed(self, texts: list[str]) -> list[list[float]]:
-            self.calls.append(list(texts))
-            return [[0.25, 0.5]] * len(texts)
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            self.calls.append([list(row) for row in ids])
+            return [[0.25, 0.5] for _row in ids]
 
         max_length = 2048
 

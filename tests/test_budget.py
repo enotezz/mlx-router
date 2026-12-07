@@ -35,3 +35,10 @@ def test_apply_memory_limits_uses_budget():
     assert calls["memory"] == 4 * 1024**3
     assert calls["cache"] == 256 * 1024 * 1024
     assert calls["cache"] == CACHE_LIMIT_BYTES
+
+
+def test_cache_limit_lives_in_limits():
+    from mlx_router.limits import CACHE_LIMIT_BYTES as LIMITED
+
+    assert CACHE_LIMIT_BYTES is LIMITED
+    assert CACHE_LIMIT_BYTES == 256 * 1024 * 1024

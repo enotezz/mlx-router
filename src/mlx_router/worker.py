@@ -4,16 +4,8 @@ import threading
 import time
 from concurrent.futures import InvalidStateError
 
-from mlx_router.engine import Embedder
 from mlx_router.errors import InputTooLong
 from mlx_router.queue import BatchQueue, Job
-
-
-def _texts(batch: list[Job]) -> list[str]:
-    texts: list[str] = []
-    for job in batch:
-        texts.extend(job.texts)
-    return texts
 
 
 def _assign(batch: list[Job], rows: list[list[float]]) -> None:
@@ -45,7 +37,7 @@ def _fail(job: Job, exc: BaseException) -> None:
 
 def run_worker(
     queue: BatchQueue,
-    embedder: Embedder,
+    embedder: object,
     stop: threading.Event,
     window_seconds: float = 0.02,
 ) -> None:
@@ -62,28 +54,29 @@ def run_worker(
                 continue
             pending = [job for job in batch if not job.future.done()]
             accepted: list[Job] = []
+            stored: list[list[list[int]]] = []
             for job in pending:
                 try:
-                    over = any(
-                        embedder.count_tokens(text) > embedder.max_length for text in job.texts
-                    )
+                    ids = embedder.tokenize(list(job.texts))
                 except Exception as exc:
                     _fail(job, exc)
                     continue
-                if over:
+                if any(len(row) > embedder.max_length for row in ids):
                     _fail(job, InputTooLong())
                 else:
                     accepted.append(job)
+                    stored.append(ids)
             if accepted:
+                flat = [row for ids in stored for row in ids]
                 try:
-                    rows = embedder.embed(_texts(accepted))
+                    rows = embedder.embed(flat)
                     _assign(accepted, rows)
                 except Exception:
-                    for job in accepted:
+                    for job, ids in zip(accepted, stored, strict=True):
                         if job.future.done():
                             continue
                         try:
-                            part = embedder.embed(list(job.texts))
+                            part = embedder.embed(ids)
                             _assign([job], part)
                         except Exception as exc:
                             _fail(job, exc)

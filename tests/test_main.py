@@ -1,3 +1,4 @@
+import json
 import signal
 import threading
 import time
@@ -48,7 +49,7 @@ def test_second_process_returns_1_without_download(tmp_path, monkeypatch, capsys
         def load(self, *_args, **_kwargs):
             raise AssertionError("mlx load")
 
-    deps = Deps(download, _Boom(), _Boom(), serve_http)
+    deps = Deps(download, _Boom(), serve_http)
     try:
         assert serve(_config(tmp_path), deps) == 1
     finally:
@@ -70,13 +71,6 @@ def test_oversized_snapshot_returns_3_without_mlx_load(tmp_path, monkeypatch, ca
     def serve_http(_app, _host, _port):
         raise AssertionError("serve")
 
-    class _Mlx:
-        def load(self, *_args, **_kwargs):
-            raise AssertionError("mlx load")
-
-        def generate(self, *_args, **_kwargs):
-            raise AssertionError("generate")
-
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
             raise AssertionError("memory limit")
@@ -87,7 +81,13 @@ def test_oversized_snapshot_returns_3_without_mlx_load(tmp_path, monkeypatch, ca
         def clear_cache(self) -> None:
             raise AssertionError("clear")
 
-    deps = Deps(download, _Mlx(), _Mx(), serve_http)
+    import mlx_router.main as main_mod
+
+    def fail_load(*_args, **_kwargs):
+        raise AssertionError("load")
+
+    monkeypatch.setattr(main_mod, "load_embedder", fail_load)
+    deps = Deps(download, _Mx(), serve_http)
     config = _config(tmp_path, max_memory_gb=1e-6)
     assert serve(config, deps) == 3
     assert captured["cache_dir"] == str(config.cache_dir)
@@ -107,13 +107,6 @@ def test_serve_uses_configured_token_caps(tmp_path, monkeypatch):
     def serve_http(app, _host, _port):
         captured["queue"] = app.state.mlx_queue
 
-    class _Mlx:
-        def load(self, *_args, **_kwargs):
-            return object(), object()
-
-        def generate(self, *_args, **_kwargs):
-            raise AssertionError("generate")
-
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
             return None
@@ -124,7 +117,23 @@ def test_serve_uses_configured_token_caps(tmp_path, monkeypatch):
         def clear_cache(self) -> None:
             return None
 
-    deps = Deps(download, _Mlx(), _Mx(), serve_http)
+    class _Embedder:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            return [[0.0] for _row in ids]
+
+        def close(self) -> None:
+            return None
+
+        width = 2
+        max_length = 100
+
+    import mlx_router.main as main_mod
+
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
+    deps = Deps(download, _Mx(), serve_http)
     config = Config(
         model="org/model",
         max_memory_gb=4,
@@ -155,31 +164,6 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
         (snapshot / "model.safetensors").write_bytes(b"x")
         return str(snapshot)
 
-    class _Outputs:
-        def __init__(self, rows: list[list[float]]) -> None:
-            self.text_embeds = type("E", (), {"tolist": lambda self: rows})()
-
-    class _Tok:
-        def __call__(self, _text: str, **_kwargs: object) -> dict:
-            return {"input_ids": [0]}
-
-    class _Mlx:
-        def load(self, snapshot_dir: object) -> tuple[object, object]:
-            assert Path(str(snapshot_dir)).is_dir()
-            return object(), _Tok()
-
-        def generate(
-            self,
-            _model,
-            _tokenizer,
-            texts: list[str],
-            max_length: int | None = None,
-            truncation: bool = True,
-        ) -> _Outputs:
-            started.set()
-            assert release.wait(timeout=2)
-            return _Outputs([[0.5, 0.25] for _text in texts])
-
     class _Mx:
         def set_memory_limit(self, nbytes: int) -> None:
             limits["memory"] = nbytes
@@ -188,7 +172,22 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
             limits["cache"] = nbytes
 
         def clear_cache(self) -> None:
+            return None
+
+    class _Embedder:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            started.set()
+            assert release.wait(timeout=2)
+            return [[0.5, 0.25] for _row in ids]
+
+        def close(self) -> None:
             cleared["n"] += 1
+
+        width = 2
+        max_length = 2048
 
     captured: dict = {}
 
@@ -209,9 +208,10 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
         captured["first"] = first
         captured["second"] = second
 
-    deps = Deps(download, _Mlx(), _Mx(), serve_http)
-
     import mlx_router.main as main_mod
+
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
+    deps = Deps(download, _Mx(), serve_http)
 
     real_create = main_mod.create_app
 
@@ -241,13 +241,6 @@ def test_failure_after_start_closes_embedder_and_joins(tmp_path, monkeypatch):
         (snapshot / "model.safetensors").write_bytes(b"x")
         return str(snapshot)
 
-    class _Mlx:
-        def load(self, _snapshot_dir: object) -> tuple[object, object]:
-            return object(), object()
-
-        def generate(self, *_args, **_kwargs):
-            raise AssertionError("generate")
-
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
             return None
@@ -256,7 +249,20 @@ def test_failure_after_start_closes_embedder_and_joins(tmp_path, monkeypatch):
             return None
 
         def clear_cache(self) -> None:
+            return None
+
+    class _Embedder:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            raise AssertionError("embed")
+
+        def close(self) -> None:
             cleared["n"] += 1
+
+        width = 2
+        max_length = 2048
 
     def serve_http(_app, _host, _port):
         raise RuntimeError("serve failed")
@@ -269,7 +275,8 @@ def test_failure_after_start_closes_embedder_and_joins(tmp_path, monkeypatch):
             return super().join(timeout)
 
     monkeypatch.setattr(main_mod.threading, "Thread", _TrackingThread)
-    deps = Deps(download, _Mlx(), _Mx(), serve_http)
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
+    deps = Deps(download, _Mx(), serve_http)
     with pytest.raises(RuntimeError, match="serve failed"):
         serve(_config(tmp_path), deps)
     assert cleared["n"] == 1
@@ -287,29 +294,26 @@ def _snapshot_download():
     return download
 
 
-class _Tok:
-    def __call__(self, _text: str, **_kwargs: object) -> dict:
-        return {"input_ids": [0]}
-
-
 def test_handle_exit_does_not_close_the_queue(tmp_path, monkeypatch):
     _home(monkeypatch, tmp_path)
     started = threading.Event()
     close_calls: list[str] = []
     captured: dict = {}
 
-    class _Outputs:
-        def __init__(self, rows: list[list[float]]) -> None:
-            self.text_embeds = type("E", (), {"tolist": lambda self: rows})()
+    class _Embedder:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
 
-    class _Mlx:
-        def load(self, _snapshot_dir: object) -> tuple[object, object]:
-            return object(), _Tok()
-
-        def generate(self, *_args, **_kwargs) -> _Outputs:
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
             started.set()
             assert captured["stop"].wait(timeout=2)
-            return _Outputs([[0.5]])
+            return [[0.5] for _row in ids]
+
+        def close(self) -> None:
+            return None
+
+        width = 2
+        max_length = 2048
 
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
@@ -349,7 +353,8 @@ def test_handle_exit_does_not_close_the_queue(tmp_path, monkeypatch):
         return real_create(model_id, queue)
 
     monkeypatch.setattr(main_mod, "create_app", capture_app)
-    deps = Deps(_snapshot_download(), _Mlx(), _Mx(), serve_http)
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
+    deps = Deps(_snapshot_download(), _Mx(), serve_http)
     assert serve(_config(tmp_path), deps) == 0
 
 
@@ -357,12 +362,18 @@ def test_keyboard_interrupt_returns_0_after_unload(tmp_path, monkeypatch):
     _home(monkeypatch, tmp_path)
     cleared = {"n": 0}
 
-    class _Mlx:
-        def load(self, _snapshot_dir: object) -> tuple[object, object]:
-            return object(), object()
+    class _Embedder:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
 
-        def generate(self, *_args, **_kwargs):
-            raise AssertionError("generate")
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            raise AssertionError("embed")
+
+        def close(self) -> None:
+            cleared["n"] += 1
+
+        width = 2
+        max_length = 2048
 
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
@@ -372,12 +383,15 @@ def test_keyboard_interrupt_returns_0_after_unload(tmp_path, monkeypatch):
             return None
 
         def clear_cache(self) -> None:
-            cleared["n"] += 1
+            return None
 
     def serve_http(_app, _host, _port):
         raise KeyboardInterrupt
 
-    deps = Deps(_snapshot_download(), _Mlx(), _Mx(), serve_http)
+    import mlx_router.main as main_mod
+
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
+    deps = Deps(_snapshot_download(), _Mx(), serve_http)
     assert serve(_config(tmp_path), deps) == 0
     assert cleared["n"] == 1
     lock_path = tmp_path / ".local" / "state" / "mlx-router" / "instance.lock"
@@ -393,18 +407,20 @@ def test_force_exit_does_not_unload_a_live_worker(tmp_path, monkeypatch):
     captured: dict = {}
     codes: list[int] = []
 
-    class _Outputs:
-        def __init__(self, rows: list[list[float]]) -> None:
-            self.text_embeds = type("E", (), {"tolist": lambda self: rows})()
+    class _Embedder:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
 
-    class _Mlx:
-        def load(self, _snapshot_dir: object) -> tuple[object, object]:
-            return object(), _Tok()
-
-        def generate(self, *_args, **_kwargs) -> _Outputs:
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
             in_embed.set()
             release.wait()
-            return _Outputs([[0.5]])
+            return [[0.5] for _row in ids]
+
+        def close(self) -> None:
+            cleared["n"] += 1
+
+        width = 2
+        max_length = 2048
 
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
@@ -414,7 +430,7 @@ def test_force_exit_does_not_unload_a_live_worker(tmp_path, monkeypatch):
             return None
 
         def clear_cache(self) -> None:
-            cleared["n"] += 1
+            return None
 
     def serve_http(app, host, port):
         captured["queue"].try_submit(["blocked"], time.monotonic())
@@ -437,7 +453,8 @@ def test_force_exit_does_not_unload_a_live_worker(tmp_path, monkeypatch):
 
     monkeypatch.setattr(main_mod, "create_app", capture_app)
     monkeypatch.setattr(main_mod.os, "_exit", fake_exit)
-    deps = Deps(_snapshot_download(), _Mlx(), _Mx(), serve_http)
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
+    deps = Deps(_snapshot_download(), _Mx(), serve_http)
     try:
         with pytest.raises(SystemExit):
             serve(_config(tmp_path), deps)
@@ -472,17 +489,13 @@ def test_download_failure_returns_4(tmp_path, monkeypatch, capsys):
         def clear_cache(self) -> None:
             cleared["n"] += 1
 
-    deps = Deps(download, object(), _Mx(), serve_http)
+    deps = Deps(download, _Mx(), serve_http)
     _assert_load_failure(tmp_path, monkeypatch, capsys, deps)
     assert cleared["n"] == 1
 
 
 def test_load_failure_returns_4(tmp_path, monkeypatch, capsys):
     cleared = {"n": 0}
-
-    class _Mlx:
-        def load(self, *_args, **_kwargs):
-            raise RuntimeError("load failed")
 
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
@@ -497,6 +510,80 @@ def test_load_failure_returns_4(tmp_path, monkeypatch, capsys):
     def serve_http(_app, _host, _port):
         raise AssertionError("serve")
 
-    deps = Deps(_snapshot_download(), _Mlx(), _Mx(), serve_http)
+    deps = Deps(_snapshot_download(), _Mx(), serve_http)
     _assert_load_failure(tmp_path, monkeypatch, capsys, deps)
     assert cleared["n"] == 1
+
+
+_SHAPE = {
+    "hidden_size": 32,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 8,
+    "intermediate_size": 64,
+    "rms_norm_eps": 1e-6,
+    "rope_theta": 10000,
+    "vocab_size": 128,
+}
+
+
+def _configured_snapshot(document: dict):
+    def download(*, repo_id: str, cache_dir: str) -> str:
+        snapshot = Path(cache_dir) / repo_id
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text(json.dumps(document))
+        (snapshot / "model.safetensors").write_bytes(b"x")
+        return str(snapshot)
+
+    return download
+
+
+def _gate_deps(download) -> Deps:
+    def serve_http(_app, _host, _port):
+        raise AssertionError("serve")
+
+    class _Mx:
+        def set_memory_limit(self, _nbytes: int) -> None:
+            return None
+
+        def set_cache_limit(self, _nbytes: int) -> None:
+            return None
+
+        def clear_cache(self) -> None:
+            return None
+
+    return Deps(download, _Mx(), serve_http)
+
+
+def test_missing_scheme_exits_4_before_serve(tmp_path, monkeypatch, capsys):
+    _home(monkeypatch, tmp_path)
+    document = {**_SHAPE, "model_type": "bert", "max_position_embeddings": 32768}
+    deps = _gate_deps(_configured_snapshot(document))
+    assert serve(_config(tmp_path, max_memory_gb=4), deps) == 4
+    assert "bert" in capsys.readouterr().err
+
+
+def test_input_cap_above_model_exits_4(tmp_path, monkeypatch, capsys):
+    _home(monkeypatch, tmp_path)
+    document = {**_SHAPE, "model_type": "qwen3", "max_position_embeddings": 8}
+    deps = _gate_deps(_configured_snapshot(document))
+    config = Config(
+        model="org/model",
+        max_memory_gb=4,
+        ttl_seconds=30.0,
+        port=8081,
+        cache_dir=tmp_path / "cache",
+        max_input_tokens=9,
+    )
+    assert serve(config, deps) == 4
+    err = capsys.readouterr().err
+    assert "9" in err
+    assert "8" in err
+
+
+def test_bad_quant_exits_4(tmp_path, monkeypatch, capsys):
+    _home(monkeypatch, tmp_path)
+    deps = _gate_deps(_configured_snapshot({"quantization": "nf4"}))
+    assert serve(_config(tmp_path, max_memory_gb=4), deps) == 4
+    assert "nf4" in capsys.readouterr().err
