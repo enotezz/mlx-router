@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import gc
+import os
 from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
+
+# We use the tokenizer only. Transformers warns when PyTorch is absent.
+os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 
 from mlx_router.errors import InputTooLong
 from mlx_router.schemes.config import ModelArgs, ModelConfig
