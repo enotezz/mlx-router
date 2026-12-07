@@ -22,6 +22,7 @@ from mlx_router.schemes.config import (
     UnsupportedArchitecture,
 )
 from mlx_router.schemes.load import load_embedder
+from mlx_router.socraticode import adapter_for
 from mlx_router.worker import run_worker
 
 _LOAD_GATES = (SchemeMissing, InputCapTooLarge, QuantUnsupported, UnsupportedArchitecture)
@@ -116,7 +117,13 @@ def serve(config: Config, deps: Deps) -> int:
                     config.max_queue_tokens,
                 ),
             )
-            app = create_app(config.model, queue)
+            adapter = adapter_for(config.driver, config.query_task)
+            # test_main patches create_app with a two-argument capture, so the no-driver
+            # path keeps the two-argument call
+            if adapter is None:
+                app = create_app(config.model, queue)
+            else:
+                app = create_app(config.model, queue, adapter)
             app.state.mlx_stop = stop
             app.state.mlx_force = force
             app.state.mlx_queue = queue

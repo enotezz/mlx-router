@@ -514,3 +514,97 @@ def test_later_group_shutdown_is_503():
     server.join(timeout=3)
     assert result["response"].status_code == 503
     assert result["response"].json()["error"]["code"] == "shutting_down"
+
+
+class _Texts:
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    def tokenize(self, texts: list[str]) -> list[list[int]]:
+        self.texts.extend(texts)
+        return [[1] for _text in texts]
+
+    def embed(self, ids: list[list[int]]) -> list[list[float]]:
+        return [[0.25, 0.5] for _row in ids]
+
+    max_length = 2048
+
+
+def _driven(queue: BatchQueue, task: str):
+    from mlx_router.socraticode import adapter_for
+
+    embedder = _Texts()
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop), daemon=True)
+    thread.start()
+    client = TestClient(create_app(MODEL, queue, adapter_for("socraticode", task)))
+    return embedder, stop, thread, client
+
+
+def test_socraticode_driver_rewrites_before_queue_and_keeps_order():
+    task = "Given a code search query, retrieve relevant code snippets that answer the query"
+    queue = BatchQueue(ttl_seconds=30)
+    embedder, stop, thread, client = _driven(queue, task)
+    inputs = [
+        "search_query: how does the queue split",
+        "search_document: src/mlx_router/queue.py\ndef split",
+        "raw chunk",
+    ]
+    try:
+        response = client.post("/v1/embeddings", json={"model": MODEL, "input": inputs})
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+    assert response.status_code == 200
+    body = response.json()
+    assert [row["index"] for row in body["data"]] == [0, 1, 2]
+    expected = [
+        f"Instruct: {task}\nQuery:how does the queue split",
+        "src/mlx_router/queue.py\ndef split",
+        "raw chunk",
+    ]
+    assert embedder.texts == expected
+    assert body["usage"]["prompt_tokens"] == sum(estimate_tokens(text) for text in expected)
+
+
+def test_document_prefix_alone_is_empty_input():
+    from mlx_router.socraticode import adapter_for
+
+    queue = BatchQueue(ttl_seconds=30)
+    client = TestClient(create_app(MODEL, queue, adapter_for("socraticode", "code")))
+    response = client.post(
+        "/v1/embeddings",
+        json={"model": MODEL, "input": "search_document: "},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "empty_input"
+    assert queue.pop_batch(now=0) == []
+
+
+def test_query_prefix_alone_is_embedded():
+    queue = BatchQueue(ttl_seconds=30)
+    embedder, stop, thread, client = _driven(queue, "code")
+    try:
+        response = client.post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": "search_query: "},
+        )
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+    assert response.status_code == 200
+    assert embedder.texts == ["Instruct: code\nQuery:"]
+
+
+def test_rewrite_over_the_input_cap_is_context_length_exceeded():
+    from mlx_router.socraticode import adapter_for
+
+    queue = BatchQueue(ttl_seconds=30, max_input_tokens=5)
+    client = TestClient(create_app(MODEL, queue, adapter_for("socraticode", "code")))
+    response = client.post(
+        "/v1/embeddings",
+        json={"model": MODEL, "input": "search_query: hi"},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "context_length_exceeded"
+    assert queue.pop_batch(now=0) == []

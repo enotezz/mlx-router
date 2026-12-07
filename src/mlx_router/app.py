@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Callable
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -83,7 +84,11 @@ async def _embed_groups(queue: BatchQueue, groups: list[list[str]]) -> list:
     return vectors
 
 
-def create_app(model_id: str, queue: BatchQueue) -> Starlette:
+def create_app(
+    model_id: str,
+    queue: BatchQueue,
+    adapt: Callable[[str], str] | None = None,
+) -> Starlette:
     async def models(_request: Request) -> JSONResponse:
         return JSONResponse(
             {
@@ -114,6 +119,8 @@ def create_app(model_id: str, queue: BatchQueue) -> Starlette:
         texts = _texts(body["input"])
         if texts is None:
             return _error("invalid input", "invalid_request_error", "invalid_input", 400)
+        if adapt is not None:
+            texts = [adapt(text) for text in texts]
         if len(texts) > MAX_INPUT_ITEMS:
             return _error("too many inputs", "invalid_request_error", "too_many_inputs", 400)
         try:

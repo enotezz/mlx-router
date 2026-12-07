@@ -28,3 +28,12 @@ def test_other_strings_pass_through():
     assert adapt_socraticode("search_query: search_document: kept", TASK) == (
         f"Instruct: {TASK}\nQuery:search_document: kept"
     )
+
+
+def test_adapter_for_is_off_without_a_driver():
+    from mlx_router.socraticode import adapter_for
+
+    assert adapter_for(None, None) is None
+    adapt = adapter_for("socraticode", TASK)
+    assert adapt is not None
+    assert adapt("search_query: split") == f"Instruct: {TASK}\nQuery:split"
