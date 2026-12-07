@@ -29,6 +29,8 @@ def parse_args(argv: list[str]) -> Config:
     parser.add_argument("--max-input-tokens", type=int, default=MAX_INPUT_TOKENS)
     parser.add_argument("--max-queue-tokens", type=int, default=MAX_QUEUE_TOKENS)
     args = parser.parse_args(argv)
+    if args.max_input_tokens < 1 or args.max_queue_tokens < 1:
+        parser.error("--max-input-tokens and --max-queue-tokens must be at least 1")
     if args.max_queue_tokens < args.max_input_tokens:
         parser.error("--max-queue-tokens must be at least --max-input-tokens")
     del args.mode

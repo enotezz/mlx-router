@@ -83,3 +83,35 @@ def test_queue_cap_below_input_cap_exits_2(capsys):
     err = capsys.readouterr().err
     assert "--max-queue-tokens" in err
     assert "--max-input-tokens" in err
+
+
+def test_non_positive_token_caps_exit_2(capsys):
+    with pytest.raises(SystemExit) as zero:
+        parse_args(
+            [
+                "--mode",
+                "embeddings",
+                "--model",
+                "org/name",
+                "--max-input-tokens",
+                "0",
+                "--max-queue-tokens",
+                "0",
+            ]
+        )
+    assert zero.value.code == 2
+    assert "at least 1" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as negative:
+        parse_args(
+            [
+                "--mode",
+                "embeddings",
+                "--model",
+                "org/name",
+                "--max-input-tokens",
+                "-5",
+                "--max-queue-tokens",
+                "-1",
+            ]
+        )
+    assert negative.value.code == 2
