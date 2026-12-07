@@ -7,8 +7,8 @@ from mlx_router.queue import BatchQueue
 from mlx_router.worker import run_worker
 
 
-def _row(ids: tuple[int, ...] = (1,), weight: int = 1) -> PreparedInput:
-    return PreparedInput(ids=ids, weight=weight)
+def _row(ids: tuple[int, ...] = (1,)) -> PreparedInput:
+    return PreparedInput(ids=ids)
 
 
 class _Embedder:
@@ -28,8 +28,9 @@ class _Embedder:
 def test_worker_embeds_one_batch_then_stops():
     queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    first = queue.try_submit([_row(), _row()], now=now)
-    second = queue.try_submit([_row()], now=now)
+    first = queue.try_submit(_row(), now=now)
+    middle = queue.try_submit(_row(), now=now)
+    second = queue.try_submit(_row(), now=now)
     stop = threading.Event()
     embedder = _Embedder()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
@@ -40,16 +41,17 @@ def test_worker_embeds_one_batch_then_stops():
     assert embedder.calls == [[[1], [1], [1]]]
     stop.set()
     thread.join(timeout=2)
-    assert first.future.result(timeout=1) == [[0.0], [1.0]]
-    assert second.future.result(timeout=1) == [[2.0]]
+    assert first.future.result(timeout=1) == [0.0]
+    assert middle.future.result(timeout=1) == [1.0]
+    assert second.future.result(timeout=1) == [2.0]
     assert not thread.is_alive()
 
 
 def test_stop_fails_the_next_batch():
-    queue = BatchQueue(ttl_seconds=30, batch_max_items=1, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30, batch_max_items=1)
     now = time.monotonic()
-    first = queue.try_submit([_row()], now=now)
-    second = queue.try_submit([_row()], now=now)
+    first = queue.try_submit(_row(), now=now)
+    second = queue.try_submit(_row(), now=now)
     started = threading.Event()
     release = threading.Event()
 
@@ -71,32 +73,32 @@ def test_stop_fails_the_next_batch():
     stop.set()
     release.set()
     thread.join(timeout=2)
-    assert first.future.result(timeout=1) == [[1.0]]
+    assert first.future.result(timeout=1) == [1.0]
     assert isinstance(second.future.exception(timeout=1), ShuttingDown)
     assert not thread.is_alive()
 
 
 def test_cancelled_job_does_not_fail_its_sibling():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    cancelled = queue.try_submit([_row()], now=now)
-    sibling = queue.try_submit([_row()], now=now)
+    cancelled = queue.try_submit(_row(), now=now)
+    sibling = queue.try_submit(_row(), now=now)
     cancelled.future.cancel()
     stop = threading.Event()
     embedder = _Embedder()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert sibling.future.result(timeout=2) == [[0.0]]
+    assert sibling.future.result(timeout=2) == [0.0]
     stop.set()
     thread.join(timeout=2)
     assert embedder.calls == [[[1]]]
 
 
 def test_one_bad_job_does_not_fail_its_sibling():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    good = queue.try_submit([_row()], now=now)
-    bad = queue.try_submit([_row((2,))], now=now)
+    good = queue.try_submit(_row(), now=now)
+    bad = queue.try_submit(_row((2,)), now=now)
 
     class _Flaky:
         def tokenize(self, texts: list[str]) -> list[list[int]]:
@@ -112,17 +114,17 @@ def test_one_bad_job_does_not_fail_its_sibling():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, _Flaky(), stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[1.0]]
+    assert good.future.result(timeout=2) == [1.0]
     assert str(bad.future.exception(timeout=1)) == "bad row"
     stop.set()
     thread.join(timeout=2)
 
 
 def test_overlong_tokenizer_text_skips_the_forward():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    short = queue.try_submit([_row()], now=now)
-    long = queue.try_submit([_row((0,) * 3000)], now=now)
+    short = queue.try_submit(_row(), now=now)
+    long = queue.try_submit(_row((0,) * 3000), now=now)
 
     class _Count:
         def __init__(self) -> None:
@@ -141,7 +143,7 @@ def test_overlong_tokenizer_text_skips_the_forward():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert short.future.result(timeout=2) == [[0.5]]
+    assert short.future.result(timeout=2) == [0.5]
     assert isinstance(long.future.exception(timeout=1), InputTooLong)
     stop.set()
     thread.join(timeout=2)
@@ -149,10 +151,10 @@ def test_overlong_tokenizer_text_skips_the_forward():
 
 
 def test_tokenizer_error_fails_only_that_job():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    good = queue.try_submit([_row()], now=now)
-    bad = queue.try_submit([_row((9,))], now=now)
+    good = queue.try_submit(_row(), now=now)
+    bad = queue.try_submit(_row((9,)), now=now)
 
     class _Count:
         def __init__(self) -> None:
@@ -173,7 +175,7 @@ def test_tokenizer_error_fails_only_that_job():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[0.5]]
+    assert good.future.result(timeout=2) == [0.5]
     assert str(bad.future.exception(timeout=1)) == "tokenize"
     stop.set()
     thread.join(timeout=2)
@@ -182,10 +184,10 @@ def test_tokenizer_error_fails_only_that_job():
 
 
 def test_batch_tokenizes_once_then_falls_back_per_job():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    good = queue.try_submit([_row()], now=now)
-    bad = queue.try_submit([_row((2,))], now=now)
+    good = queue.try_submit(_row(), now=now)
+    bad = queue.try_submit(_row((2,)), now=now)
     tokenize_calls: list[list[str]] = []
 
     class _Batch:
@@ -208,7 +210,7 @@ def test_batch_tokenizes_once_then_falls_back_per_job():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[0.5]]
+    assert good.future.result(timeout=2) == [0.5]
     assert str(bad.future.exception(timeout=1)) == "tokenize"
     stop.set()
     thread.join(timeout=2)
@@ -218,10 +220,10 @@ def test_batch_tokenizes_once_then_falls_back_per_job():
 
 
 def test_retry_embeds_stored_ids_without_tokenizing_again():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    first = queue.try_submit([_row()], now=now)
-    second = queue.try_submit([_row()], now=now)
+    first = queue.try_submit(_row(), now=now)
+    second = queue.try_submit(_row(), now=now)
     tokenize_calls: list[list[str]] = []
     embed_calls: list[list[list[int]]] = []
 
@@ -242,8 +244,8 @@ def test_retry_embeds_stored_ids_without_tokenizing_again():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, _Retry(), stop))
     thread.start()
-    assert first.future.result(timeout=2) == [[1.0]]
-    assert second.future.result(timeout=2) == [[1.0]]
+    assert first.future.result(timeout=2) == [1.0]
+    assert second.future.result(timeout=2) == [1.0]
     stop.set()
     thread.join(timeout=2)
     assert tokenize_calls == []
@@ -252,10 +254,10 @@ def test_retry_embeds_stored_ids_without_tokenizing_again():
 
 
 def test_bad_id_row_fails_only_that_job():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    good = queue.try_submit([_row()], now=now)
-    bad = queue.try_submit([_row((2,))], now=now)
+    good = queue.try_submit(_row(), now=now)
+    bad = queue.try_submit(_row((2,)), now=now)
 
     class _Ids:
         def __init__(self) -> None:
@@ -276,7 +278,7 @@ def test_bad_id_row_fails_only_that_job():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[0.5]]
+    assert good.future.result(timeout=2) == [0.5]
     assert isinstance(bad.future.exception(timeout=1), TypeError)
     stop.set()
     thread.join(timeout=2)
@@ -285,10 +287,10 @@ def test_bad_id_row_fails_only_that_job():
 
 
 def test_short_per_job_rows_fail_only_that_job():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    good = queue.try_submit([_row()], now=now)
-    bad = queue.try_submit([_row((2,))], now=now)
+    good = queue.try_submit(_row(), now=now)
+    bad = queue.try_submit(_row((2,)), now=now)
 
     class _ShortRows:
         def __init__(self) -> None:
@@ -311,7 +313,7 @@ def test_short_per_job_rows_fail_only_that_job():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[0.5]]
+    assert good.future.result(timeout=2) == [0.5]
     assert str(bad.future.exception(timeout=1)) == "expected 1 embeddings, got 0"
     stop.set()
     thread.join(timeout=2)
@@ -320,10 +322,10 @@ def test_short_per_job_rows_fail_only_that_job():
 
 
 def test_extra_per_job_rows_fail_only_that_job():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    good = queue.try_submit([_row()], now=now)
-    bad = queue.try_submit([_row((2,))], now=now)
+    good = queue.try_submit(_row(), now=now)
+    bad = queue.try_submit(_row((2,)), now=now)
 
     class _ExtraRows:
         def __init__(self) -> None:
@@ -346,7 +348,7 @@ def test_extra_per_job_rows_fail_only_that_job():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[0.5]]
+    assert good.future.result(timeout=2) == [0.5]
     assert str(bad.future.exception(timeout=1)) == "expected 1 embeddings, got 2"
     stop.set()
     thread.join(timeout=2)
@@ -355,10 +357,10 @@ def test_extra_per_job_rows_fail_only_that_job():
 
 
 def test_row_count_mismatch_does_not_embed_again():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30)
     now = time.monotonic()
-    first = queue.try_submit([_row()], now=now)
-    second = queue.try_submit([_row()], now=now)
+    first = queue.try_submit(_row(), now=now)
+    second = queue.try_submit(_row(), now=now)
     calls = {"n": 0}
 
     class _Short:
@@ -394,12 +396,12 @@ def test_worker_continues_after_pop_batch_raises():
         return real_pop(now)
 
     queue.pop_batch = pop  # type: ignore[method-assign]
-    job = queue.try_submit([_row()], now=time.monotonic())
+    job = queue.try_submit(_row(), now=time.monotonic())
     stop = threading.Event()
     embedder = _Embedder()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert job.future.result(timeout=2) == [[0.0]]
+    assert job.future.result(timeout=2) == [0.0]
     stop.set()
     thread.join(timeout=2)
     assert not thread.is_alive()
@@ -407,7 +409,7 @@ def test_worker_continues_after_pop_batch_raises():
 
 def test_worker_does_not_tokenize():
     queue = BatchQueue(ttl_seconds=30)
-    job = queue.try_submit([_row((7, 8))], now=time.monotonic())
+    job = queue.try_submit(_row((7, 8)), now=time.monotonic())
     calls = {"n": 0}
 
     class _Count:
@@ -425,7 +427,7 @@ def test_worker_does_not_tokenize():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert job.future.result(timeout=2) == [[1.0]]
+    assert job.future.result(timeout=2) == [1.0]
     stop.set()
     thread.join(timeout=2)
     assert calls["n"] == 0

@@ -61,30 +61,20 @@ async def _read_capped(request: Request) -> bytes | JSONResponse:
     return b"".join(chunks)
 
 
-async def _embed_groups(queue: BatchQueue, groups: list[list[PreparedInput]]) -> list:
-    vectors: list = []
-    started: float | None = None
-    for index, group in enumerate(groups):
-        abort: threading.Event | None = None
-        try:
-            if index == 0:
-                job = queue.try_submit(group, time.monotonic())
-                started = job.accepted_at
-            else:
-                assert started is not None
-                deadline = started + queue.ttl_seconds
-                abort = threading.Event()
-                job = await asyncio.to_thread(queue.submit_waiting, group, deadline, abort)
-            vectors.extend(await asyncio.wrap_future(job.future))
-        except asyncio.CancelledError:
-            if abort is not None:
-                queue.note_abort(abort)
-            raise
-        except (Busy, RequestExpired, ShuttingDown, InputTooLong):
-            raise
-        except Exception as exc:
-            raise RuntimeError("embedding failed") from exc
-    return vectors
+async def _embed_rows(queue: BatchQueue, items: list[PreparedInput]) -> list:
+    if not items:
+        return []
+    abort = threading.Event()
+    try:
+        jobs = await asyncio.to_thread(queue.submit, items, time.monotonic(), abort)
+        return [await asyncio.wrap_future(job.future) for job in jobs]
+    except asyncio.CancelledError:
+        queue.note_abort(abort)
+        raise
+    except (Busy, RequestExpired, ShuttingDown, InputTooLong, EmptyInput):
+        raise
+    except Exception as exc:
+        raise RuntimeError("embedding failed") from exc
 
 
 def _adapt_strings(raw: object, adapt: Callable[[str], str]) -> object | None:
@@ -163,19 +153,9 @@ def create_app(
                 prepared.param,
             )
         try:
-            groups = queue.split(list(prepared.items))
+            vectors = await _embed_rows(queue, list(prepared.items))
         except EmptyInput:
             return _error("empty input", "invalid_request_error", "empty_input", 400, "input")
-        except InputTooLong:
-            return _error(
-                "context length exceeded",
-                "invalid_request_error",
-                "context_length_exceeded",
-                400,
-                "input",
-            )
-        try:
-            vectors = await _embed_groups(queue, groups)
         except Busy:
             return _error("server busy", "rate_limit_error", "rate_limit_exceeded", 429)
         except RequestExpired:

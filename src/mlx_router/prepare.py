@@ -8,7 +8,6 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class PreparedInput:
     ids: tuple[int, ...]
-    weight: int
 
 
 @dataclass(frozen=True)
@@ -39,8 +38,6 @@ def prepare_embeddings(
     max_request_tokens: int,
     tokenize: Callable[[list[str]], list[list[int]]],
 ) -> PreparedRequest | RequestError:
-    from mlx_router.queue import estimate_tokens
-
     if body.get("model") != model_id:
         return _error("model not found", "model_not_found", "model", 404)
 
@@ -63,26 +60,20 @@ def prepare_embeddings(
     if kind in {"string", "strings"}:
         raw_rows = tokenize(texts)
         built = [tuple(row) for row in raw_rows]
-        weights = [estimate_tokens(text) for text in texts]
     else:
         for row in rows:
             if any(token < 0 or token >= vocab_size for token in row):
                 return _error("invalid input", "invalid_input", "input", 400)
         built = [tuple(row) for row in rows]
-        weights = [len(row) for row in built]
 
     if any(len(row) > max_input_tokens for row in built):
-        return _error("context length exceeded", "context_length_exceeded", "input", 400)
-    if kind in {"string", "strings"} and any(weight > max_input_tokens for weight in weights):
         return _error("context length exceeded", "context_length_exceeded", "input", 400)
 
     usage = sum(len(row) for row in built)
     if usage > max_request_tokens:
         return _error("too many tokens", "too_many_tokens", "input", 400)
 
-    items = tuple(
-        PreparedInput(ids=row, weight=weight) for row, weight in zip(built, weights, strict=True)
-    )
+    items = tuple(PreparedInput(ids=row) for row in built)
     return PreparedRequest(
         items=items,
         usage_tokens=usage,

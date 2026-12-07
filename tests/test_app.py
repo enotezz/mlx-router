@@ -9,7 +9,7 @@ from starlette.testclient import TestClient
 
 from mlx_router.app import create_app
 from mlx_router.prepare import PreparedInput
-from mlx_router.queue import BatchQueue, estimate_tokens
+from mlx_router.queue import BatchQueue
 from mlx_router.worker import run_worker
 
 MODEL = "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
@@ -160,14 +160,13 @@ def test_list_input_preserves_order_and_index():
     body = response.json()
     assert [item["index"] for item in body["data"]] == [0, 1]
     assert [item["embedding"] for item in body["data"]] == [[0.25, 0.5], [0.25, 0.5]]
-    estimated = estimate_tokens("aa") + estimate_tokens("bbb")
-    assert body["usage"] == {"prompt_tokens": estimated, "total_tokens": estimated}
-    assert embedder.calls == [[[1], [1]]]
+    assert body["usage"] == {"prompt_tokens": 2, "total_tokens": 2}
+    assert [row for call in embedder.calls for row in call] == [[1], [1]]
 
 
 def test_busy_is_openai_429():
     queue = BatchQueue(ttl_seconds=30, max_requests=1)
-    queue.try_submit([PreparedInput(ids=(1,), weight=1)], now=0)
+    queue.try_submit(PreparedInput(ids=(1,)), now=0)
     response = _client(queue).post(
         "/v1/embeddings",
         json={"model": MODEL, "input": "ab"},
@@ -178,7 +177,7 @@ def test_busy_is_openai_429():
     assert error["message"] == "server busy"
     assert error["type"] == "rate_limit_error"
     assert error["param"] is None
-    assert queue.pop_batch(now=0)[0].rows == ((1,),)
+    assert queue.pop_batch(now=0)[0].ids == (1,)
 
 
 def test_expired_request_is_408():
@@ -300,15 +299,18 @@ def test_waiting_does_not_block_a_second_request():
         time.sleep(0.005)
     assert len(queue._waiting) == 2
     for job in queue.pop_batch(time.monotonic()):
-        job.future.set_result([[0.25, 0.5]] * len(job.rows))
+        job.future.set_result([0.25, 0.5])
     for thread in threads:
         thread.join(timeout=2)
     assert sorted(response.status_code for response in done) == [200, 200]
 
 
 def test_split_rejected_when_queue_is_full_leaves_queue_unchanged():
-    queue = BatchQueue(ttl_seconds=30, max_requests=1, batch_max_tokens=1)
-    queue.try_submit([PreparedInput(ids=(1,), weight=1)], now=0)
+    queue = BatchQueue(
+        ttl_seconds=30,
+        max_requests=1,
+    )
+    queue.try_submit(PreparedInput(ids=(1,)), now=0)
     response = _client(queue).post(
         "/v1/embeddings",
         json={"model": MODEL, "input": ["ab", "cd"]},
@@ -318,11 +320,11 @@ def test_split_rejected_when_queue_is_full_leaves_queue_unchanged():
     assert error["code"] == "rate_limit_exceeded"
     assert error["type"] == "rate_limit_error"
     assert error["param"] is None
-    assert [job.rows for job in queue.pop_batch(now=0)] == [((1,),)]
+    assert [job.ids for job in queue.pop_batch(now=0)] == [(1,)]
 
 
 def test_input_list_over_batch_cap_is_split_in_order():
-    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=4)
+    queue = BatchQueue(ttl_seconds=30)
     embedder, stop, thread = _start_worker(queue)
     texts = ["ab", "cd", "ef", "gh", "ij"]
     try:
@@ -337,12 +339,12 @@ def test_input_list_over_batch_cap_is_split_in_order():
     body = response.json()
     assert [item["index"] for item in body["data"]] == [0, 1, 2, 3, 4]
     assert [item["embedding"] for item in body["data"]] == [[0.25, 0.5]] * 5
-    assert embedder.calls == [[[1], [1], [1], [1]], [[1]]]
+    assert [row for call in embedder.calls for row in call] == [[1]] * 5
     assert queue.pop_batch(now=0) == []
 
 
 def test_item_cap_splits_three_texts_into_two_and_one():
-    queue = BatchQueue(ttl_seconds=30, batch_max_items=2, batch_max_tokens=100)
+    queue = BatchQueue(ttl_seconds=30, batch_max_items=2)
     embedder, stop, thread = _start_worker(queue)
     try:
         response = _client(queue).post(
@@ -353,7 +355,8 @@ def test_item_cap_splits_three_texts_into_two_and_one():
         stop.set()
         thread.join(timeout=2)
     assert response.status_code == 200
-    assert embedder.calls == [[[1], [1]], [[1]]]
+    assert [row for call in embedder.calls for row in call] == [[1], [1], [1]]
+    assert all(len(call) <= 2 for call in embedder.calls)
     indexes = [item["index"] for item in response.json()["data"]]
     assert indexes == [0, 1, 2]
 
@@ -412,7 +415,7 @@ def test_empty_and_too_long_are_400():
     missing = client.post("/v1/embeddings", json={"model": MODEL})
     too_long = client.post(
         "/v1/embeddings",
-        json={"model": MODEL, "input": "abcdefghij"},
+        json={"model": MODEL, "input": [0, 1, 2]},
     )
     assert empty.status_code == 400
     assert empty.json()["error"]["code"] == "empty_input"
@@ -435,21 +438,34 @@ def test_empty_and_too_long_are_400():
     assert queue.pop_batch(now=0) == []
 
 
-def test_text_between_batch_and_input_caps_is_context_length_exceeded():
-    queue = BatchQueue(ttl_seconds=30, max_input_tokens=8, batch_max_tokens=1)
-    response = _client(queue).post(
-        "/v1/embeddings",
-        json={"model": MODEL, "input": "abcdefgh"},
-    )
-    assert response.status_code == 400
-    assert response.json()["error"]["code"] == "context_length_exceeded"
-    assert response.json()["error"]["type"] == "invalid_request_error"
-    assert response.json()["error"]["param"] == "input"
-    assert queue.pop_batch(now=0) == []
+def test_row_under_the_input_cap_is_not_context_length_exceeded():
+    queue = BatchQueue(ttl_seconds=30, max_input_tokens=8192)
+
+    class _Long(_RecordingEmbedder):
+        max_length = 8192
+
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] * 3000 for _text in texts]
+
+    embedder = _Long()
+    _embedder, stop, thread = _start_worker(queue, embedder)
+    try:
+        response = _client(queue, embedder).post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": "abcdefgh"},
+        )
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+    assert response.status_code == 200
+    assert embedder.calls == [[[1] * 3000]]
 
 
 def test_later_group_waits_for_a_slot_and_returns_every_vector():
-    queue = BatchQueue(ttl_seconds=5, max_requests=1, batch_max_tokens=1)
+    queue = BatchQueue(
+        ttl_seconds=5,
+        max_requests=1,
+    )
     client = _client(queue)
     entered = threading.Event()
     real_wait = queue._space.wait
@@ -470,24 +486,24 @@ def test_later_group_waits_for_a_slot_and_returns_every_vector():
     def serve() -> None:
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if queue._waiting and queue._waiting[0][0].rows == ((1,),):
+            if queue._waiting and queue._waiting[0][0].ids == (1,):
                 break
             time.sleep(0.005)
         first = queue.pop_batch(time.monotonic())
-        queue.try_submit([PreparedInput(ids=(9,), weight=1)], time.monotonic())
-        first[0].future.set_result([[0.25, 0.5]])
+        queue.try_submit(PreparedInput(ids=(9,)), time.monotonic())
+        first[0].future.set_result([0.25, 0.5])
         assert entered.wait(timeout=2)
         time.sleep(0.02)
         busy = client.post("/v1/embeddings", json={"model": MODEL, "input": "zz"})
         result["busy"] = busy.status_code
-        assert queue.pop_batch(time.monotonic())[0].rows == ((9,),)
+        assert queue.pop_batch(time.monotonic())[0].ids == (9,)
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if queue._waiting and queue._waiting[0][0].rows == ((1,),):
+            if queue._waiting and queue._waiting[0][0].ids == (1,):
                 break
             time.sleep(0.005)
         second = queue.pop_batch(time.monotonic())
-        second[0].future.set_result([[0.25, 0.5]])
+        second[0].future.set_result([0.25, 0.5])
 
     poster = threading.Thread(target=post)
     server = threading.Thread(target=serve)
@@ -503,7 +519,10 @@ def test_later_group_waits_for_a_slot_and_returns_every_vector():
 
 
 def test_later_group_expires_with_408_and_is_not_queued(monkeypatch: pytest.MonkeyPatch):
-    queue = BatchQueue(ttl_seconds=30, max_requests=1, batch_max_tokens=1)
+    queue = BatchQueue(
+        ttl_seconds=30,
+        max_requests=1,
+    )
     client = _client(queue)
     result: dict = {}
 
@@ -516,14 +535,14 @@ def test_later_group_expires_with_408_and_is_not_queued(monkeypatch: pytest.Monk
     def serve() -> None:
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if queue._waiting and queue._waiting[0][0].rows == ((1,),):
+            if queue._waiting and queue._waiting[0][0].ids == (1,):
                 break
             time.sleep(0.005)
         first = queue.pop_batch(time.monotonic())
-        queue.try_submit([PreparedInput(ids=(9,), weight=1)], time.monotonic())
-        frozen = first[0].accepted_at + queue.ttl_seconds + 1
+        queue.try_submit(PreparedInput(ids=(9,)), time.monotonic())
+        frozen = first[0].deadline + 1
         monkeypatch.setattr("mlx_router.queue.time.monotonic", lambda: frozen)
-        first[0].future.set_result([[0.25, 0.5]])
+        first[0].future.set_result([0.25, 0.5])
 
     poster = threading.Thread(target=post)
     server = threading.Thread(target=serve)
@@ -533,13 +552,17 @@ def test_later_group_expires_with_408_and_is_not_queued(monkeypatch: pytest.Monk
     server.join(timeout=3)
     assert result["response"].status_code == 408
     assert result["response"].json()["error"]["code"] == "timeout"
-    queued = [job.rows for job, _tokens in queue._waiting]
-    assert queued == [((9,),)]
-    assert ((1,),) not in queued
+    assert "data" not in result["response"].json()
+    queued = [job.ids for job, _tokens in queue._waiting]
+    assert queued == [(9,)]
+    assert (1,) not in queued
 
 
 def test_later_group_shutdown_is_503():
-    queue = BatchQueue(ttl_seconds=5, max_requests=1, batch_max_tokens=1)
+    queue = BatchQueue(
+        ttl_seconds=5,
+        max_requests=1,
+    )
     client = _client(queue)
     entered = threading.Event()
     real_wait = queue._space.wait
@@ -560,12 +583,12 @@ def test_later_group_shutdown_is_503():
     def serve() -> None:
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if queue._waiting and queue._waiting[0][0].rows == ((1,),):
+            if queue._waiting and queue._waiting[0][0].ids == (1,):
                 break
             time.sleep(0.005)
         first = queue.pop_batch(time.monotonic())
-        queue.try_submit([PreparedInput(ids=(9,), weight=1)], time.monotonic())
-        first[0].future.set_result([[0.25, 0.5]])
+        queue.try_submit(PreparedInput(ids=(9,)), time.monotonic())
+        first[0].future.set_result([0.25, 0.5])
         assert entered.wait(timeout=2)
         queue.close()
 
@@ -614,16 +637,16 @@ def test_token_ids_skip_tokenize_and_keep_the_row():
     assert response.json()["usage"] == {"prompt_tokens": 3, "total_tokens": 3}
 
 
-def test_usage_counts_the_end_token_and_the_queue_does_not():
+def test_usage_and_the_queue_both_count_the_end_token():
     queue = BatchQueue(ttl_seconds=30)
-    seen: list[list[PreparedInput]] = []
-    original = queue.try_submit
+    seen: list[PreparedInput] = []
+    original = queue.submit
 
-    def spy(items, now):
-        seen.append(list(items))
-        return original(items, now)
+    def spy(items, now, abort=None):
+        seen.extend(items)
+        return original(items, now, abort)
 
-    queue.try_submit = spy  # type: ignore[method-assign]
+    queue.submit = spy  # type: ignore[method-assign]
 
     class _End(_RecordingEmbedder):
         def tokenize(self, texts: list[str]) -> list[list[int]]:
@@ -641,8 +664,7 @@ def test_usage_counts_the_end_token_and_the_queue_does_not():
         thread.join(timeout=2)
     assert response.status_code == 200
     assert response.json()["usage"]["prompt_tokens"] == 2
-    assert seen[0][0].weight == 1
-    assert seen[0][0].ids == (7, 99)
+    assert seen[0].ids == (7, 99)
 
 
 def test_dimensions_one_normalizes_the_prefix():
@@ -709,29 +731,25 @@ def test_base64_encoding_on_the_wire():
     assert decoded == struct.pack("<ff", 1.0, -2.0)
 
 
-def test_estimate_over_cap_does_not_queue():
+def test_old_character_estimate_does_not_reject_short_ids():
     queue = BatchQueue(ttl_seconds=30, max_input_tokens=8)
-    calls: list[object] = []
-    original = queue.try_submit
-
-    def spy(*args, **kwargs):
-        calls.append(args)
-        return original(*args, **kwargs)
-
-    queue.try_submit = spy  # type: ignore[method-assign]
 
     class _Short(_RecordingEmbedder):
         def tokenize(self, texts: list[str]) -> list[list[int]]:
             return [[1] for _text in texts]
 
-    response = _client(queue, _Short()).post(
-        "/v1/embeddings",
-        json={"model": MODEL, "input": "a" * 40},
-    )
-    assert response.status_code == 400
-    assert response.json()["error"]["code"] == "context_length_exceeded"
-    assert response.json()["error"]["param"] == "input"
-    assert calls == []
+    embedder = _Short()
+    _embedder, stop, thread = _start_worker(queue, embedder)
+    try:
+        response = _client(queue, embedder).post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": "a" * 40},
+        )
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+    assert response.status_code == 200
+    assert embedder.calls == [[[1]]]
 
 
 def test_request_token_cap_does_not_queue():
@@ -845,7 +863,13 @@ def test_rewrite_over_the_input_cap_is_context_length_exceeded():
     from mlx_router.socraticode import adapter_for
 
     queue = BatchQueue(ttl_seconds=30, max_input_tokens=5)
-    client = _client(queue, _Texts(), adapt=adapter_for("socraticode", "code"))
+
+    class _Over(_Texts):
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            self.texts.extend(texts)
+            return [[1] * 6 for _text in texts]
+
+    client = _client(queue, _Over(), adapt=adapter_for("socraticode", "code"))
     response = client.post(
         "/v1/embeddings",
         json={"model": MODEL, "input": "search_query: hi"},
@@ -905,3 +929,26 @@ def test_driver_leaves_token_ids_unchanged():
     assert response.status_code == 200
     assert embedder.tokenize_calls == 0
     assert embedder.calls == [[[1, 2, 3]]]
+
+
+def test_same_bucket_rows_share_the_first_forward():
+    queue = BatchQueue(ttl_seconds=30, max_input_tokens=2048)
+
+    class _Lengths(_RecordingEmbedder):
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            lengths = {"short": 10, "long": 100, "also": 12}
+            return [[1] * lengths[text] for text in texts]
+
+    embedder = _Lengths()
+    _embedder, stop, thread = _start_worker(queue, embedder)
+    try:
+        response = _client(queue, embedder).post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": ["short", "long", "also"]},
+        )
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+    assert response.status_code == 200
+    assert [item["index"] for item in response.json()["data"]] == [0, 1, 2]
+    assert embedder.calls == [[[1] * 10, [1] * 12], [[1] * 100]]
