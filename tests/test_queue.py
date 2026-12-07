@@ -194,3 +194,20 @@ def test_submit_waiting_rejects_empty_and_too_long_without_waiting():
     with pytest.raises(EmptyInput):
         queue.submit_waiting([""], deadline=time.monotonic() + 5)
     assert [job.texts for job in queue.pop_batch(time.monotonic())] == [("held",)]
+
+
+def test_queue_exceptions_are_defined_on_errors():
+    from mlx_router import errors
+    from mlx_router.queue import (
+        Busy,
+        EmptyInput,
+        InputTooLong,
+        RequestExpired,
+        ShuttingDown,
+    )
+
+    assert Busy is errors.Busy
+    assert InputTooLong is errors.InputTooLong
+    assert EmptyInput is errors.EmptyInput
+    assert RequestExpired is errors.RequestExpired
+    assert ShuttingDown is errors.ShuttingDown

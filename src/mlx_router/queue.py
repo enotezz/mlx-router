@@ -4,29 +4,17 @@ from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
 
+from mlx_router.errors import (
+    Busy,
+    EmptyInput,
+    InputTooLong,
+    RequestExpired,
+    ShuttingDown,
+)
+
 
 def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
-
-
-class Busy(Exception):
-    pass
-
-
-class InputTooLong(Exception):
-    pass
-
-
-class EmptyInput(Exception):
-    pass
-
-
-class RequestExpired(Exception):
-    pass
-
-
-class ShuttingDown(Exception):
-    pass
 
 
 @dataclass
