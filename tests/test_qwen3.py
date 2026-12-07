@@ -220,7 +220,7 @@ def _small_args() -> ModelArgs:
     )
 
 
-def test_prepare_tokenizer_forces_right_padding():
+def test_prepare_tokenizer_requires_pad_token_id():
     from mlx_router.schemes.qwen3 import prepare_tokenizer
 
     class _Tokenizer:
@@ -228,7 +228,7 @@ def test_prepare_tokenizer_forces_right_padding():
         pad_token_id = 151643
 
     tokenizer = prepare_tokenizer(_Tokenizer())
-    assert tokenizer.padding_side == "right"
+    assert tokenizer.padding_side == "left"
 
     class _MissingPad:
         padding_side = "left"
@@ -283,7 +283,7 @@ def test_load_drops_lm_head(tmp_path, monkeypatch):
     )
     embedder = Qwen3Scheme().load(snapshot, config, max_length=64, mx_module=mx)
     assert embedder.width == 32
-    assert embedder._tokenizer.padding_side == "right"
+    assert embedder._tokenizer.padding_side == "left"
     names = [name for name, _ in mx_utils.tree_flatten(embedder._model.parameters())]
     assert names
     assert not any(name.startswith("lm_head") for name in names)

@@ -165,10 +165,8 @@ class Qwen3Embedder:
 
 
 def prepare_tokenizer(tokenizer: object) -> object:
-    """Set padding_side to 'right'. Raise RuntimeError if pad_token_id is None."""
     if tokenizer.pad_token_id is None:
         raise RuntimeError("pad_token_id is None")
-    tokenizer.padding_side = "right"
     return tokenizer
 
 
