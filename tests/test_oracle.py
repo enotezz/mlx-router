@@ -43,6 +43,10 @@ def test_qwen3_matches_mlx_embeddings_on_the_dwq_snapshot():
     config = read_model_config(snapshot / "config.json")
     embedder = Qwen3Scheme().load(snapshot, config, max_length=2048, mx_module=mx)
     model, tokenizer = mlx_embeddings.load(str(snapshot))
+    embedder._model.set_dtype(mx.float32)
+    model.set_dtype(mx.float32)
+    mx.eval(embedder._model.parameters(), model.parameters())
+    embedder._forward = mx.compile(lambda ids, mask: embedder._model(ids, mask))
 
     def scheme_vectors(texts: list[str]) -> list[list[float]]:
         return embedder.embed(embedder.tokenize(texts))
