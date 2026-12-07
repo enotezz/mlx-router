@@ -8,6 +8,10 @@ def test_package_dir_matches_the_shared_slug(tmp_path):
     assert found == tmp_path / "proj-29ccbcbc" / "mlx-community__Qwen3-Embedding-4B-4bit-DWQ"
 
 
+def test_package_dir_stays_under_root_for_the_filesystem_root(tmp_path):
+    assert package_dir("/", "org/model", tmp_path) == tmp_path / "root-8a5edab2" / "org__model"
+
+
 def test_classify_query_document_context_and_other():
     assert classify_input("search_query: how does lock work") == ("query", None)
     assert classify_input("search_document: src/a.kt\nfun a()") == ("document", "src/a.kt")

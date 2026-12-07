@@ -15,7 +15,8 @@ def package_dir(project: str, model: str, root: Path | None = None) -> Path:
         root = Path(os.environ.get("MLX_ROUTER_ANALYTICS_ROOT") or default)
     # The fork hashes the resolved path string, so no symlink resolution here.
     normalized = posixpath.normpath(project)
-    basename = posixpath.basename(normalized) or normalized
+    # An empty basename would give an absolute name and escape root.
+    basename = posixpath.basename(normalized) or "root"
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:8]
     return root / f"{basename}-{digest}" / model.replace("/", "__")
 
