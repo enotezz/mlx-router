@@ -1,6 +1,10 @@
 # mlx-router
 
-Experimental local embeddings server for Apple Silicon. One process loads one MLX model and serves OpenAI `POST /v1/embeddings` on `127.0.0.1`.
+Local MLX server for Apple Silicon. One process loads one model and serves an OpenAI-compatible HTTP API on `127.0.0.1`.
+
+Embeddings are available. Completions are the next mode.
+
+## Run
 
 ```bash
 mlx-router --mode embeddings \
@@ -10,9 +14,25 @@ mlx-router --mode embeddings \
   --port 8081
 ```
 
-When the in-memory queue is full, the server answers busy and does not keep the request body.
+The process binds to `127.0.0.1`. Weights come from the Hugging Face cache (`--cache-dir`, default `~/.cache/huggingface`). A second process exits instead of loading another snapshot.
 
-A request that waits longer than `--ttl` is dropped with an error and is not embedded; a batch the worker has already started still finishes, and the model stays loaded until the process exits.
+## API
+
+`GET /v1/models` returns the loaded model.
+
+`POST /v1/embeddings` takes a JSON body. `model` must be the snapshot this process loaded. `input` is a string or a list of strings.
+
+When the in-memory queue is full, the server answers `429` and does not keep the request body.
+
+A request that waits longer than `--ttl` is dropped with `408` and is not embedded. A batch the worker has already started still finishes. The model stays loaded until the process exits.
+
+## Clients
+
+```bash
+curl http://127.0.0.1:8081/v1/embeddings \
+  -H 'content-type: application/json' \
+  -d '{"model":"mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ","input":"hello"}'
+```
 
 Point SocratiCode at this server with:
 
@@ -23,4 +43,16 @@ EMBEDDING_DIMENSIONS=1024
 LMSTUDIO_URL=http://127.0.0.1:8081/v1
 ```
 
-The live width check does not start the server. Start the command above, then run `MLX_ROUTER_SMOKE=1 python -m pytest -m smoke -v --no-cov`. Without that variable the smoke test is skipped. `python -m pytest -m "not smoke"` runs the rest of the suite and prints branch coverage for `mlx_router`. `ruff check .` and `ruff format --check .` are the lint and format checks. Dev tools install with `pip install -e ".[dev]"`.
+## Develop
+
+Dev tools install with `pip install -e ".[dev]"`.
+
+`python -m pytest -m "not smoke"` runs the suite and prints branch coverage for `mlx_router`. `ruff check .` and `ruff format --check .` are the lint and format checks.
+
+The smoke test does not start the server. Start the command in [Run](#run), then run `MLX_ROUTER_SMOKE=1 python -m pytest -m smoke -v --no-cov`. Without that variable the smoke test is skipped.
+
+## Next
+
+Completions are a second port: a token loop and a KV cache, selected by `model_type`, in the same one-process server.
+
+Embedding schemes are specified in [issue #1](https://github.com/enotezz/mlx-router/issues/1).
