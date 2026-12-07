@@ -244,3 +244,18 @@ def test_pop_batch_expires_a_stale_job_behind_a_fresh_head():
     stale = queue.try_submit(["stale"], now=0)
     assert queue.pop_batch(now=5) == [fresh]
     assert isinstance(stale.future.exception(timeout=0), RequestExpired)
+
+
+def test_close_ignores_a_cancelled_future():
+    queue = BatchQueue(ttl_seconds=30)
+    job = queue.try_submit(["aa"], now=0)
+    job.future.cancel()
+    queue.close()
+    assert queue.pop_batch(now=0) == []
+
+
+def test_pop_batch_ignores_a_cancelled_expired_future():
+    queue = BatchQueue(ttl_seconds=5)
+    job = queue.try_submit(["aa"], now=0)
+    job.future.cancel()
+    assert queue.pop_batch(now=5) == []

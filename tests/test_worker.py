@@ -1,6 +1,7 @@
 import threading
 import time
 
+from mlx_router.errors import ShuttingDown
 from mlx_router.queue import BatchQueue
 from mlx_router.worker import run_worker
 
@@ -20,9 +21,101 @@ def test_worker_embeds_one_batch_then_stops():
     first = queue.try_submit(["aa", "bb"], now=now)
     second = queue.try_submit(["cc"], now=now)
     stop = threading.Event()
-    stop.set()
     embedder = _Embedder()
-    run_worker(queue, embedder, stop, window_seconds=0.02)
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
+    thread.start()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not embedder.calls:
+        time.sleep(0.005)
     assert embedder.calls == [["aa", "bb", "cc"]]
+    stop.set()
+    thread.join(timeout=2)
     assert first.future.result(timeout=1) == [[0.0], [1.0]]
     assert second.future.result(timeout=1) == [[2.0]]
+    assert not thread.is_alive()
+
+
+def test_stop_fails_the_next_batch():
+    queue = BatchQueue(ttl_seconds=30, batch_max_items=1, batch_max_tokens=100)
+    now = time.monotonic()
+    first = queue.try_submit(["aa"], now=now)
+    second = queue.try_submit(["bb"], now=now)
+    started = threading.Event()
+    release = threading.Event()
+
+    class _Block:
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            started.set()
+            assert release.wait(timeout=2)
+            return [[1.0]]
+
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, _Block(), stop))
+    thread.start()
+    assert started.wait(timeout=2)
+    stop.set()
+    release.set()
+    thread.join(timeout=2)
+    assert first.future.result(timeout=1) == [[1.0]]
+    assert isinstance(second.future.exception(timeout=1), ShuttingDown)
+    assert not thread.is_alive()
+
+
+def test_cancelled_job_does_not_fail_its_sibling():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    now = time.monotonic()
+    cancelled = queue.try_submit(["aa"], now=now)
+    sibling = queue.try_submit(["bb"], now=now)
+    cancelled.future.cancel()
+    stop = threading.Event()
+    embedder = _Embedder()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
+    thread.start()
+    assert sibling.future.result(timeout=2) == [[0.0]]
+    stop.set()
+    thread.join(timeout=2)
+    assert embedder.calls == [["bb"]]
+
+
+def test_one_bad_job_does_not_fail_its_sibling():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    now = time.monotonic()
+    good = queue.try_submit(["aa"], now=now)
+    bad = queue.try_submit(["bad"], now=now)
+
+    class _Flaky:
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            if len(texts) > 1 or "bad" in texts:
+                raise RuntimeError("bad row")
+            return [[1.0]]
+
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, _Flaky(), stop))
+    thread.start()
+    assert good.future.result(timeout=2) == [[1.0]]
+    assert str(bad.future.exception(timeout=1)) == "bad row"
+    stop.set()
+    thread.join(timeout=2)
+
+
+def test_worker_continues_after_pop_batch_raises():
+    queue = BatchQueue(ttl_seconds=30)
+    real_pop = queue.pop_batch
+    calls = {"n": 0}
+
+    def pop(now: float):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("pop failed")
+        return real_pop(now)
+
+    queue.pop_batch = pop  # type: ignore[method-assign]
+    job = queue.try_submit(["aa"], now=time.monotonic())
+    stop = threading.Event()
+    embedder = _Embedder()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
+    thread.start()
+    assert job.future.result(timeout=2) == [[0.0]]
+    stop.set()
+    thread.join(timeout=2)
+    assert not thread.is_alive()

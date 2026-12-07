@@ -24,7 +24,13 @@ def _assign(batch: list[Job], rows: list[list[float]]) -> None:
     if offset != len(rows):
         raise RuntimeError(f"expected {offset} embeddings, got {len(rows)}")
     for job, part in zip(batch, parts, strict=True):
-        job.future.set_result(part)
+        if not job.future.done():
+            job.future.set_result(part)
+
+
+def _fail(job: Job, exc: BaseException) -> None:
+    if not job.future.done():
+        job.future.set_exception(exc)
 
 
 def run_worker(
@@ -33,17 +39,32 @@ def run_worker(
     stop: threading.Event,
     window_seconds: float = 0.02,
 ) -> None:
-    while True:
-        batch = queue.pop_batch(time.monotonic())
-        if not batch:
+    try:
+        while True:
             if stop.is_set():
                 return
-            stop.wait(window_seconds)
-            continue
-        try:
-            rows = embedder.embed(_texts(batch))
-            _assign(batch, rows)
-        except Exception as exc:
-            for job in batch:
-                if not job.future.done():
-                    job.future.set_exception(exc)
+            try:
+                batch = queue.pop_batch(time.monotonic())
+            except Exception:
+                continue
+            if not batch:
+                stop.wait(window_seconds)
+                continue
+            pending = [job for job in batch if not job.future.done()]
+            if pending:
+                try:
+                    rows = embedder.embed(_texts(pending))
+                    _assign(pending, rows)
+                except Exception:
+                    for job in pending:
+                        if job.future.done():
+                            continue
+                        try:
+                            part = embedder.embed(list(job.texts))
+                            _assign([job], part)
+                        except Exception as exc:
+                            _fail(job, exc)
+            if stop.is_set():
+                return
+    finally:
+        queue.close()

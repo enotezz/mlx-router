@@ -127,8 +127,13 @@ class BatchQueue:
                     raise RequestExpired()
                 self._space.wait(timeout=remaining)
 
+    def _complete(self, job: Job, exc: BaseException) -> None:
+        if job.future.done():
+            return
+        job.future.set_exception(exc)
+
     def _expire(self, job: Job) -> None:
-        job.future.set_exception(RequestExpired())
+        self._complete(job, RequestExpired())
 
     def pop_batch(self, now: float) -> list[Job]:
         expired: list[Job] = []
@@ -174,4 +179,4 @@ class BatchQueue:
                 waiting.append(job)
             self._waiting_tokens = 0
         for job in waiting:
-            job.future.set_exception(ShuttingDown())
+            self._complete(job, ShuttingDown())
