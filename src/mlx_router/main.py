@@ -65,9 +65,7 @@ def serve(config: Config, deps: Deps) -> int:
         return 1
     try:
         try:
-            snapshot = Path(
-                deps.download(repo_id=config.model, cache_dir=str(config.cache_dir))
-            )
+            snapshot = Path(deps.download(repo_id=config.model, cache_dir=str(config.cache_dir)))
             try:
                 assert_weights_fit(snapshot, config.max_memory_gb)
             except WeightsTooLarge:
