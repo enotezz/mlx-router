@@ -9,6 +9,19 @@ import mlx.nn as nn
 from mlx_router.errors import InputTooLong
 from mlx_router.schemes.config import ModelArgs, ModelConfig
 
+_BUCKET_EDGES = (32, 64, 128, 256, 512, 1024, 2048)
+
+
+def bucket_length(length: int, max_length: int) -> int:
+    """Smallest bucket edge at least `length`. `max_length` is always the last edge."""
+    edges = [edge for edge in _BUCKET_EDGES if edge <= max_length]
+    if not edges or edges[-1] != max_length:
+        edges.append(max_length)
+    for edge in edges:
+        if length <= edge:
+            return edge
+    return edges[-1]
+
 
 def _score_mask(attention_mask: mx.array) -> mx.array:
     """Causal mask with pad keys removed. Shape (batch, 1, query, key)."""
@@ -108,6 +121,7 @@ class Qwen3Embedder:
         self._model = model
         self._tokenizer = tokenizer
         self._mx = mx_module
+        self._forward = model
         self.width = width
         self.max_length = max_length
 
@@ -124,10 +138,10 @@ class Qwen3Embedder:
         if any(len(row) > self.max_length for row in batch):
             raise InputTooLong("input longer than max_length")
         pad_id = self._tokenizer.pad_token_id
-        padded_length = max(len(row) for row in batch)
+        padded_length = bucket_length(max(len(row) for row in batch), self.max_length)
         ids = [row + [pad_id] * (padded_length - len(row)) for row in batch]
         mask = [[1] * len(row) + [0] * (padded_length - len(row)) for row in batch]
-        hidden = self._model(self._mx.array(ids), self._mx.array(mask))
+        hidden = self._forward(self._mx.array(ids), self._mx.array(mask))
         index = self._mx.array(mask).sum(axis=-1) - 1
         pooled = hidden[self._mx.arange(len(batch)), index]
         norm = self._mx.sqrt(self._mx.sum(pooled * pooled, axis=-1, keepdims=True))
@@ -137,6 +151,7 @@ class Qwen3Embedder:
 
     def close(self) -> None:
         self._model = None
+        self._forward = None
         self._tokenizer = None
         self._mx.clear_cache()
         gc.collect()
@@ -185,10 +200,13 @@ class Qwen3Scheme:
         from transformers import AutoTokenizer
 
         tokenizer = prepare_tokenizer(AutoTokenizer.from_pretrained(str(snapshot)))
-        return Qwen3Embedder(
+        embedder = Qwen3Embedder(
             model,
             tokenizer,
             mx_module,
             width=config.args.hidden_size,
             max_length=max_length,
         )
+        mx_module.eval(model.parameters())
+        embedder._forward = mx_module.compile(lambda ids, mask: model(ids, mask))
+        return embedder

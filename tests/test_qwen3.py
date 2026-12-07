@@ -38,6 +38,108 @@ def test_embed_rejects_overlong_ids():
         embedder.embed([[1, 2, 3]])
 
 
+def test_bucket_length_rounds_up_and_stops_at_max_length():
+    from mlx_router.schemes.qwen3 import bucket_length
+
+    assert bucket_length(1, 2048) == 32
+    assert bucket_length(32, 2048) == 32
+    assert bucket_length(33, 2048) == 64
+    assert bucket_length(2048, 2048) == 2048
+    assert bucket_length(40, 100) == 64
+    assert bucket_length(80, 100) == 100
+    assert bucket_length(10, 16) == 16
+
+
+def test_embed_right_pads_to_the_bucket():
+    import mlx.core as mx
+
+    class _Spy:
+        def __call__(self, ids, mask):
+            self.ids = ids
+            self.mask = mask
+            batch, length = ids.shape
+            return mx.zeros((batch, length, 4))
+
+    spy = _Spy()
+    embedder = Qwen3Embedder(spy, _PadTokenizer(), mx, width=4, max_length=2048)
+    row = list(range(1, 41))
+    embedder.embed([row])
+    assert tuple(spy.ids.shape) == (1, 64)
+    assert spy.mask.tolist() == [[1] * 40 + [0] * 24]
+    assert spy.ids[0, :40].tolist() == row
+    assert spy.ids[0, 40:].tolist() == [0] * 24
+
+
+def test_load_evaluates_parameters_before_compile(tmp_path, monkeypatch):
+    import mlx.core as mx
+
+    from mlx_router.schemes.config import ModelConfig
+    from mlx_router.schemes.qwen3 import Qwen3Scheme
+
+    snapshot = _save_snapshot(tmp_path, _float_weights())
+    order = []
+    compile_kwargs = []
+
+    class _Mx:
+        def load(self, path):
+            return mx.load(path)
+
+        def eval(self, *args, **kwargs):
+            order.append(("eval",))
+            return mx.eval(*args, **kwargs)
+
+        def compile(self, function, *args, **kwargs):
+            order.append(("compile",))
+            compile_kwargs.append(kwargs)
+            return mx.compile(function, *args, **kwargs)
+
+    class _Tokenizer:
+        pad_token_id = 0
+        padding_side = "left"
+
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: _Tokenizer(),
+    )
+    config = ModelConfig(
+        model_type="qwen3",
+        args=_small_args(),
+        quant_bits=None,
+        quant_group_size=None,
+        use_sliding_window=False,
+    )
+    Qwen3Scheme().load(snapshot, config, max_length=64, mx_module=_Mx())
+    assert order == [("eval",), ("compile",)]
+    assert all(kwargs.get("shapeless") is not True for kwargs in compile_kwargs)
+
+
+def test_compiled_bucket_matches_eager_forward():
+    import mlx.core as mx
+
+    model = Qwen3Model(_small_args())
+    mx.eval(model.parameters())
+
+    class _Unused:
+        def __call__(self, *args, **kwargs):
+            raise AssertionError("embed must call _forward")
+
+    embedder = Qwen3Embedder(_Unused(), _PadTokenizer(), mx, width=32, max_length=64)
+    embedder._forward = mx.compile(lambda ids, mask: model(ids, mask))
+
+    def eager_vector(ids: list[int]) -> list[float]:
+        length = len(ids)
+        hidden = model(mx.array([ids]), mx.array([[1] * length]))
+        pooled = hidden[0, length - 1]
+        pooled = pooled / mx.sqrt(mx.sum(pooled * pooled))
+        mx.eval(pooled)
+        return pooled.tolist()
+
+    short = [1, 2, 3]
+    long = list(range(1, 41))
+    assert _cosine(embedder.embed([short])[0], eager_vector(short)) >= 0.9999
+    assert _cosine(embedder.embed([long])[0], eager_vector(long)) >= 0.9999
+
+
 def _cosine(left: list[float], right: list[float]) -> float:
     dot = sum(a * b for a, b in zip(left, right, strict=True))
     left_norm = math.sqrt(sum(a * a for a in left))
