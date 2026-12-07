@@ -107,7 +107,12 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
             return object(), object()
 
         def generate(
-            self, _model, _tokenizer, texts: list[str], max_length: int | None = None
+            self,
+            _model,
+            _tokenizer,
+            texts: list[str],
+            max_length: int | None = None,
+            truncation: bool = True,
         ) -> _Outputs:
             started.set()
             assert release.wait(timeout=2)

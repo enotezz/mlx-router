@@ -3,6 +3,8 @@ from __future__ import annotations
 import gc
 from pathlib import Path
 
+from mlx_router.limits import MAX_INPUT_TOKENS
+
 
 class Embedder:
     def __init__(
@@ -11,14 +13,22 @@ class Embedder:
         tokenizer: object,
         mlx_embeddings_module: object,
         mx_module: object,
+        max_length: int = MAX_INPUT_TOKENS,
     ) -> None:
         self._model = model
         self._tokenizer = tokenizer
         self._mlx = mlx_embeddings_module
         self._mx = mx_module
+        self.max_length = max_length
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        outputs = self._mlx.generate(self._model, self._tokenizer, texts, max_length=2048)
+        outputs = self._mlx.generate(
+            self._model,
+            self._tokenizer,
+            texts,
+            max_length=self.max_length,
+            truncation=False,
+        )
         rows = outputs.text_embeds.tolist()
         if len(rows) != len(texts):
             raise RuntimeError(f"expected {len(texts)} embeddings, got {len(rows)}")
@@ -35,6 +45,7 @@ def load_embedder(
     snapshot_dir: Path,
     mlx_embeddings_module: object,
     mx_module: object,
+    max_length: int = MAX_INPUT_TOKENS,
 ) -> Embedder:
     model, tokenizer = mlx_embeddings_module.load(snapshot_dir)
-    return Embedder(model, tokenizer, mlx_embeddings_module, mx_module)
+    return Embedder(model, tokenizer, mlx_embeddings_module, mx_module, max_length)

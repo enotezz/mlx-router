@@ -11,6 +11,13 @@ from mlx_router.errors import (
     RequestExpired,
     ShuttingDown,
 )
+from mlx_router.limits import (
+    BATCH_MAX_ITEMS,
+    BATCH_MAX_TOKENS,
+    MAX_INPUT_TOKENS,
+    MAX_QUEUE_TOKENS,
+    MAX_REQUESTS,
+)
 
 
 def estimate_tokens(text: str) -> int:
@@ -28,11 +35,11 @@ class BatchQueue:
     def __init__(
         self,
         ttl_seconds: float,
-        max_requests: int = 64,
-        max_tokens: int = 8192,
-        max_input_tokens: int = 2048,
-        batch_max_tokens: int = 2048,
-        batch_max_items: int = 16,
+        max_requests: int = MAX_REQUESTS,
+        max_tokens: int = MAX_QUEUE_TOKENS,
+        max_input_tokens: int = MAX_INPUT_TOKENS,
+        batch_max_tokens: int = BATCH_MAX_TOKENS,
+        batch_max_items: int = BATCH_MAX_ITEMS,
     ) -> None:
         self.ttl_seconds = ttl_seconds
         self.max_requests = max_requests

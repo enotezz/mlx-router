@@ -1,6 +1,6 @@
 from pathlib import Path
 
-CACHE_LIMIT_BYTES = 256 * 1024 * 1024
+from mlx_router.limits import CACHE_LIMIT_BYTES
 
 
 class WeightsTooLarge(RuntimeError):
