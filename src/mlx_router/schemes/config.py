@@ -48,7 +48,14 @@ def _quant_fields(raw: object) -> tuple[int, int]:
     if isinstance(raw, dict):
         bits = raw.get("bits")
         group_size = raw.get("group_size")
-        if isinstance(bits, int) and isinstance(group_size, int):
+        mode = raw.get("mode", "affine")
+        quant_method = raw.get("quant_method", "affine")
+        if (
+            isinstance(bits, int)
+            and isinstance(group_size, int)
+            and mode == "affine"
+            and quant_method == "affine"
+        ):
             return bits, group_size
     raise QuantUnsupported(f"unsupported quantization {raw}")
 

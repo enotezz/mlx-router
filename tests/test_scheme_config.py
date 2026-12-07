@@ -76,6 +76,40 @@ def test_bad_quant_names_the_value(tmp_path):
     assert "nf4" in str(raised.value)
 
 
+def test_omitted_mode_is_affine(tmp_path):
+    config = read_model_config(_write_config(tmp_path, DWQ))
+    assert config.quant_bits == 4
+    assert config.quant_group_size == 64
+
+
+def test_explicit_affine_mode_is_accepted(tmp_path):
+    document = dict(DWQ)
+    document["quantization"] = {"bits": 4, "group_size": 64, "mode": "affine"}
+    config = read_model_config(_write_config(tmp_path, document))
+    assert config.quant_bits == 4
+    assert config.quant_group_size == 64
+
+
+def test_mxfp4_mode_is_unsupported(tmp_path):
+    document = dict(DWQ)
+    document["quantization"] = {"bits": 4, "group_size": 64, "mode": "mxfp4"}
+    with pytest.raises(QuantUnsupported) as raised:
+        read_model_config(_write_config(tmp_path, document))
+    assert "mxfp4" in str(raised.value)
+
+
+def test_gptq_quant_method_is_unsupported(tmp_path):
+    document = {key: value for key, value in DWQ.items() if key != "quantization"}
+    document["quantization_config"] = {
+        "bits": 4,
+        "group_size": 64,
+        "quant_method": "gptq",
+    }
+    with pytest.raises(QuantUnsupported) as raised:
+        read_model_config(_write_config(tmp_path, document))
+    assert "gptq" in str(raised.value)
+
+
 def test_input_cap_above_model_max(tmp_path):
     config = read_model_config(_write_config(tmp_path, DWQ))
     with pytest.raises(InputCapTooLarge) as raised:
