@@ -65,14 +65,21 @@ def serve(config: Config, deps: Deps) -> int:
         print("mlx-router already running", file=sys.stderr)
         return 1
     try:
-        snapshot = resolve_snapshot(config.model, config.cache_dir, deps.download)
         try:
-            assert_weights_fit(snapshot, config.max_memory_gb)
-        except WeightsTooLarge:
-            print("weights exceed memory budget", file=sys.stderr)
-            return 3
-        apply_memory_limits(config.max_memory_gb, deps.mx_module)
-        embedder = load_embedder(snapshot, deps.mlx_embeddings_module, deps.mx_module)
+            snapshot = resolve_snapshot(config.model, config.cache_dir, deps.download)
+            try:
+                assert_weights_fit(snapshot, config.max_memory_gb)
+            except WeightsTooLarge:
+                print("weights exceed memory budget", file=sys.stderr)
+                return 3
+            apply_memory_limits(config.max_memory_gb, deps.mx_module)
+            embedder = load_embedder(snapshot, deps.mlx_embeddings_module, deps.mx_module)
+        except Exception:
+            clear_cache = getattr(deps.mx_module, "clear_cache", None)
+            if clear_cache is not None:
+                clear_cache()
+            print("mlx-router failed to load model", file=sys.stderr)
+            return 4
         queue: BatchQueue | None = None
         worker: threading.Thread | None = None
         started = False

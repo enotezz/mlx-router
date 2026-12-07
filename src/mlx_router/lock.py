@@ -15,4 +15,7 @@ def acquire_instance_lock(lock_path: Path) -> BinaryIO:
     except BlockingIOError as exc:
         handle.close()
         raise InstanceAlreadyRunning(str(lock_path)) from exc
+    except Exception:
+        handle.close()
+        raise
     return handle

@@ -394,3 +394,58 @@ def test_force_exit_does_not_unload_a_live_worker(tmp_path, monkeypatch):
         assert cleared["n"] == 0
     finally:
         release.set()
+
+
+def _assert_load_failure(tmp_path: Path, monkeypatch, capsys, deps: Deps) -> None:
+    _home(monkeypatch, tmp_path)
+    assert serve(_config(tmp_path), deps) == 4
+    captured = capsys.readouterr()
+    assert captured.err == "mlx-router failed to load model\n"
+    assert "Traceback" not in captured.err
+    assert "Traceback" not in captured.out
+    lock_path = tmp_path / ".local" / "state" / "mlx-router" / "instance.lock"
+    again = acquire_instance_lock(lock_path)
+    again.close()
+
+
+def test_download_failure_returns_4(tmp_path, monkeypatch, capsys):
+    cleared = {"n": 0}
+
+    def download(**_kwargs):
+        raise RuntimeError("network down")
+
+    def serve_http(_app, _host, _port):
+        raise AssertionError("serve")
+
+    class _Mx:
+        def clear_cache(self) -> None:
+            cleared["n"] += 1
+
+    deps = Deps(download, object(), _Mx(), serve_http)
+    _assert_load_failure(tmp_path, monkeypatch, capsys, deps)
+    assert cleared["n"] == 1
+
+
+def test_load_failure_returns_4(tmp_path, monkeypatch, capsys):
+    cleared = {"n": 0}
+
+    class _Mlx:
+        def load(self, *_args, **_kwargs):
+            raise RuntimeError("load failed")
+
+    class _Mx:
+        def set_memory_limit(self, _nbytes: int) -> None:
+            return None
+
+        def set_cache_limit(self, _nbytes: int) -> None:
+            return None
+
+        def clear_cache(self) -> None:
+            cleared["n"] += 1
+
+    def serve_http(_app, _host, _port):
+        raise AssertionError("serve")
+
+    deps = Deps(_snapshot_download(), _Mlx(), _Mx(), serve_http)
+    _assert_load_failure(tmp_path, monkeypatch, capsys, deps)
+    assert cleared["n"] == 1
