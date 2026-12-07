@@ -366,6 +366,29 @@ def test_wait_for_work_returns_when_a_job_is_submitted():
     assert not thread.is_alive()
 
 
+def test_one_text_between_the_default_batch_and_a_raised_cap_is_queued():
+    text = "a" * (3000 * 4 - 3)
+    queue = BatchQueue(
+        ttl_seconds=30,
+        max_input_tokens=8192,
+        max_tokens=8192,
+        batch_max_tokens=max(2048, 8192),
+    )
+    job = queue.try_submit([text], now=0)
+    assert job.future.done() is False
+
+
+def test_texts_under_the_per_text_cap_are_not_a_batch_overflow():
+    text = "a" * (200 * 4 - 3)
+    queue = BatchQueue(
+        ttl_seconds=30,
+        max_input_tokens=512,
+        batch_max_tokens=max(2048, 512),
+    )
+    job = queue.try_submit([text, text, text], now=0)
+    assert job.future.done() is False
+
+
 def test_close_continues_when_set_exception_raises_invalid_state():
     queue = BatchQueue(ttl_seconds=30)
     first = queue.try_submit(["aa"], now=0)

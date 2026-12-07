@@ -12,11 +12,19 @@ import uvicorn
 from mlx_router.app import create_app
 from mlx_router.budget import WeightsTooLarge, apply_memory_limits, assert_weights_fit
 from mlx_router.cli import Config, parse_args
-from mlx_router.engine import load_embedder
-from mlx_router.limits import FORCE_JOIN_SECONDS, LIMIT_CONCURRENCY
+from mlx_router.limits import BATCH_MAX_TOKENS, FORCE_JOIN_SECONDS, LIMIT_CONCURRENCY
 from mlx_router.lock import InstanceAlreadyRunning, acquire_instance_lock
 from mlx_router.queue import BatchQueue
+from mlx_router.schemes.config import (
+    InputCapTooLarge,
+    QuantUnsupported,
+    SchemeMissing,
+    UnsupportedArchitecture,
+)
+from mlx_router.schemes.load import load_embedder
 from mlx_router.worker import run_worker
+
+_LOAD_GATES = (SchemeMissing, InputCapTooLarge, QuantUnsupported, UnsupportedArchitecture)
 
 _LOCK = Path(".local") / "state" / "mlx-router" / "instance.lock"
 
@@ -36,7 +44,6 @@ class EmbeddingServer(uvicorn.Server):
 @dataclass(frozen=True)
 class Deps:
     download: Callable
-    mlx_embeddings_module: object
     mx_module: object
     serve_http: Callable
 
@@ -47,13 +54,18 @@ def http_config(app: object, host: str, port: int) -> uvicorn.Config:
 
 def default_deps() -> Deps:
     import mlx.core as mx
-    import mlx_embeddings
     from huggingface_hub import snapshot_download
 
     def serve_http(app: object, host: str, port: int) -> None:
         EmbeddingServer(http_config(app, host, port)).run()
 
-    return Deps(snapshot_download, mlx_embeddings, mx, serve_http)
+    return Deps(snapshot_download, mx, serve_http)
+
+
+def _clear_mx(mx_module: object) -> None:
+    clear_cache = getattr(mx_module, "clear_cache", None)
+    if clear_cache is not None:
+        clear_cache()
 
 
 def serve(config: Config, deps: Deps) -> int:
@@ -72,12 +84,22 @@ def serve(config: Config, deps: Deps) -> int:
                 print("weights exceed memory budget", file=sys.stderr)
                 return 3
             apply_memory_limits(config.max_memory_gb, deps.mx_module)
-            embedder = load_embedder(snapshot, deps.mlx_embeddings_module, deps.mx_module)
-        except Exception:
-            clear_cache = getattr(deps.mx_module, "clear_cache", None)
-            if clear_cache is not None:
-                clear_cache()
-            print("mlx-router failed to load model", file=sys.stderr)
+            try:
+                embedder = load_embedder(
+                    snapshot,
+                    max_length=config.max_input_tokens,
+                    mx_module=deps.mx_module,
+                )
+            except _LOAD_GATES as exc:
+                _clear_mx(deps.mx_module)
+                print(str(exc), file=sys.stderr)
+                return 4
+        except Exception as exc:
+            _clear_mx(deps.mx_module)
+            print(
+                f"mlx-router failed to load model: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
             return 4
         queue: BatchQueue | None = None
         worker: threading.Thread | None = None
@@ -85,7 +107,15 @@ def serve(config: Config, deps: Deps) -> int:
         stop = threading.Event()
         force = threading.Event()
         try:
-            queue = BatchQueue(ttl_seconds=config.ttl_seconds)
+            queue = BatchQueue(
+                ttl_seconds=config.ttl_seconds,
+                max_tokens=config.max_queue_tokens,
+                max_input_tokens=config.max_input_tokens,
+                batch_max_tokens=min(
+                    max(BATCH_MAX_TOKENS, config.max_input_tokens),
+                    config.max_queue_tokens,
+                ),
+            )
             app = create_app(config.model, queue)
             app.state.mlx_stop = stop
             app.state.mlx_force = force

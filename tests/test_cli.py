@@ -43,3 +43,75 @@ def test_chat_mode_and_missing_model_exit_2():
     with pytest.raises(SystemExit) as missing:
         parse_args(["--mode", "embeddings"])
     assert missing.value.code == 2
+
+
+def test_token_caps_default_and_parse():
+    cfg = parse_args(["--mode", "embeddings", "--model", "org/name"])
+    assert cfg.max_input_tokens == 2048
+    assert cfg.max_queue_tokens == 8192
+    custom = parse_args(
+        [
+            "--mode",
+            "embeddings",
+            "--model",
+            "org/name",
+            "--max-input-tokens",
+            "100",
+            "--max-queue-tokens",
+            "400",
+        ]
+    )
+    assert custom.max_input_tokens == 100
+    assert custom.max_queue_tokens == 400
+
+
+def test_queue_cap_below_input_cap_exits_2(capsys):
+    with pytest.raises(SystemExit) as caught:
+        parse_args(
+            [
+                "--mode",
+                "embeddings",
+                "--model",
+                "org/name",
+                "--max-input-tokens",
+                "100",
+                "--max-queue-tokens",
+                "99",
+            ]
+        )
+    assert caught.value.code == 2
+    err = capsys.readouterr().err
+    assert "--max-queue-tokens" in err
+    assert "--max-input-tokens" in err
+
+
+def test_non_positive_token_caps_exit_2(capsys):
+    with pytest.raises(SystemExit) as zero:
+        parse_args(
+            [
+                "--mode",
+                "embeddings",
+                "--model",
+                "org/name",
+                "--max-input-tokens",
+                "0",
+                "--max-queue-tokens",
+                "0",
+            ]
+        )
+    assert zero.value.code == 2
+    assert "at least 1" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as negative:
+        parse_args(
+            [
+                "--mode",
+                "embeddings",
+                "--model",
+                "org/name",
+                "--max-input-tokens",
+                "-5",
+                "--max-queue-tokens",
+                "-1",
+            ]
+        )
+    assert negative.value.code == 2

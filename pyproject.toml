@@ -3,8 +3,8 @@ name = "mlx-router"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
-    "mlx",
-    "mlx-embeddings",
+    "mlx[cpu]>=0.32.5",
+    "transformers",
     "huggingface_hub",
     "starlette",
     "uvicorn",
@@ -13,12 +13,16 @@ dependencies = [
 [project.scripts]
 mlx-router = "mlx_router.main:main"
 
+[project.entry-points."mlx_router.embedding_schemes"]
+qwen3 = "mlx_router.schemes.qwen3:Qwen3Scheme"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
     "pytest-cov>=6",
     "ruff>=0.11",
 ]
+oracle = ["mlx-embeddings==0.1.0"]
 
 [build-system]
 requires = ["setuptools>=61"]
@@ -35,6 +39,7 @@ addopts = [
 ]
 markers = [
     "smoke: live embedding check against a server the operator started; skipped unless MLX_ROUTER_SMOKE=1",
+    "oracle: compare Qwen3Scheme with mlx-embeddings 0.1.0; skipped unless MLX_ROUTER_ORACLE=1",
 ]
 
 [tool.coverage.run]
