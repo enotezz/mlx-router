@@ -18,25 +18,25 @@ pip install -e ".[dev]"
 mlx-router --mode embeddings \
   --model mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ \
   --max-memory-gb 4 \
-  --max-input-tokens 2048 \
+  --max-input-tokens 8192 \
   --max-queue-tokens 8192 \
   --ttl 30 \
   --port 8081
 ```
 
-`--max-input-tokens` is the per-text cap. It defaults to 2048 and must be at least 1. One forward holds at most `max(2048, --max-input-tokens)` estimated tokens. `--max-queue-tokens` defaults to 8192 and must be at least 1.
+`--max-input-tokens` is the per-input cap (default 8192). `--max-queue-tokens` defaults to 8192. `--max-request-inputs` defaults to 2048. `--max-request-tokens` defaults to 300000. Each flag must be at least 1. One forward holds at most `min(max(2048, --max-input-tokens), --max-queue-tokens)` of admission weight.
 
 The process binds to `127.0.0.1`. `--cache-dir` defaults to `~/.cache/huggingface`, which is this process's cache root: repos are stored directly under that directory, not under `~/.cache/huggingface/hub`. Reusing an existing hub cache means `--cache-dir ~/.cache/huggingface/hub`. A second process exits instead of loading another snapshot.
 
 ## API
 
-`GET /v1/models` returns the loaded model.
+`GET /v1/models` returns the loaded model. Each model has `created` (unix second when the snapshot finished loading) and `owned_by` (`mlx-router`).
 
-`POST /v1/embeddings` takes a JSON body. `model` must be the snapshot this process loaded. `input` is a string or a list of strings.
+`POST /v1/embeddings` takes a JSON body. `model` must be the snapshot this process loaded. `input` is one of four forms: a string, an array of strings, an array of token ids, or an array of arrays of token ids. `dimensions` shortens the vector and L2-normalizes the prefix. `encoding_format` is `float` or `base64`; omitted is `float`. `user` is ignored.
 
-When the in-memory queue is full, the server answers `429` and does not keep the request body.
+`usage.prompt_tokens` and `usage.total_tokens` count tokens actually embedded, including the end token on strings. Caller-supplied id rows are not tokenized and do not grow an end token.
 
-A request that waits longer than `--ttl` is dropped with `408` and is not embedded. A batch the worker has already started still finishes. The model stays loaded until the process exits.
+Every error object includes `param` (JSON `null` when no single field is at fault). A full queue is 429 `rate_limit_error` / `rate_limit_exceeded` and does not keep the request body. A body over 4 MiB is 400 `request_too_large`. A request that waits longer than `--ttl` is dropped with 408 (a local extension) and is not embedded. A batch the worker has already started still finishes. The model stays loaded until the process exits.
 
 ## Clients
 
