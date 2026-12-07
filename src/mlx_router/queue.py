@@ -31,6 +31,21 @@ class Job:
     deadline: float
     future: Future[list[float]]
     abort: threading.Event | None = None
+    enqueued_at: float = 0.0
+    embed_started: float | None = None
+    embed_batch: int | None = None
+    embed_seconds: float | None = None
+
+
+def request_timing(jobs: list[Job]) -> tuple[int | None, int | None]:
+    waits = [job.embed_started - job.enqueued_at for job in jobs if job.embed_started is not None]
+    queue_wait_ms = round(max(waits) * 1000) if waits else None
+    batches: dict[int, float] = {}
+    for job in jobs:
+        if job.embed_batch is not None:
+            batches.setdefault(job.embed_batch, job.embed_seconds or 0.0)
+    forward_ms = round(sum(batches.values()) * 1000) if batches else None
+    return queue_wait_ms, forward_ms
 
 
 class BatchQueue:
@@ -81,7 +96,13 @@ class BatchQueue:
         deadline: float,
         abort: threading.Event | None,
     ) -> Job:
-        job = Job(ids=ids, deadline=deadline, future=Future(), abort=abort)
+        job = Job(
+            ids=ids,
+            deadline=deadline,
+            future=Future(),
+            abort=abort,
+            enqueued_at=time.time(),
+        )
         self._waiting.append((job, tokens))
         self._waiting_tokens += tokens
         return job

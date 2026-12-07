@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import threading
 import time
 from concurrent.futures import InvalidStateError
@@ -27,6 +28,18 @@ def _fail(job: Job, exc: BaseException) -> None:
         job.future.set_exception(exc)
     except InvalidStateError:
         return
+
+
+_batches = itertools.count(1)
+
+
+def _stamp(jobs: list[Job], started: float) -> None:
+    batch = next(_batches)
+    seconds = time.time() - started
+    for job in jobs:
+        job.embed_started = started
+        job.embed_batch = batch
+        job.embed_seconds = seconds
 
 
 def run_worker(
@@ -60,18 +73,24 @@ def run_worker(
                 accepted.append(job)
                 stored.append(ids)
             if accepted:
+                started = time.time()
                 try:
                     rows = embedder.embed(stored)
                 except Exception:
+                    _stamp(accepted, started)
                     for job, ids in zip(accepted, stored, strict=True):
                         if job.future.done():
                             continue
+                        part_started = time.time()
                         try:
                             part = embedder.embed([ids])
                             _assign([job], part)
                         except Exception as exc:
                             _fail(job, exc)
+                        finally:
+                            _stamp([job], part_started)
                 else:
+                    _stamp(accepted, started)
                     try:
                         _assign(accepted, rows)
                     except Exception as exc:
