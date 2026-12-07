@@ -147,8 +147,63 @@ def test_serve_uses_configured_token_caps(tmp_path, monkeypatch):
     queue = captured["queue"]
     assert queue.max_tokens == 400
     assert queue.max_input_tokens == 100
-    assert queue.batch_max_tokens == 100
+    assert queue.batch_max_tokens == 2048
     assert queue.batch_max_items == 16
+
+
+def test_batch_budget_grows_with_the_input_cap(tmp_path, monkeypatch):
+    _home(monkeypatch, tmp_path)
+    captured: dict = {}
+
+    def download(*, repo_id: str, cache_dir: str) -> str:
+        snapshot = Path(cache_dir) / repo_id
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x")
+        return str(snapshot)
+
+    def serve_http(app, _host, _port):
+        captured["queue"] = app.state.mlx_queue
+
+    class _Mx:
+        def set_memory_limit(self, _nbytes: int) -> None:
+            return None
+
+        def set_cache_limit(self, _nbytes: int) -> None:
+            return None
+
+        def clear_cache(self) -> None:
+            return None
+
+    class _Embedder:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            return [[0.0] for _row in ids]
+
+        def close(self) -> None:
+            return None
+
+        width = 2
+        max_length = 100
+
+    import mlx_router.main as main_mod
+
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
+    deps = Deps(download, _Mx(), serve_http)
+    config = Config(
+        model="org/model",
+        max_memory_gb=4,
+        ttl_seconds=30.0,
+        port=8081,
+        cache_dir=tmp_path / "cache",
+        max_input_tokens=8192,
+        max_queue_tokens=8192,
+    )
+    assert serve(config, deps) == 0
+    queue = captured["queue"]
+    assert queue.batch_max_tokens == 8192
+    assert queue.max_input_tokens == 8192
 
 
 def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):

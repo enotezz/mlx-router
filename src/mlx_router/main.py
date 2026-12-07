@@ -12,7 +12,7 @@ import uvicorn
 from mlx_router.app import create_app
 from mlx_router.budget import WeightsTooLarge, apply_memory_limits, assert_weights_fit
 from mlx_router.cli import Config, parse_args
-from mlx_router.limits import FORCE_JOIN_SECONDS, LIMIT_CONCURRENCY
+from mlx_router.limits import BATCH_MAX_TOKENS, FORCE_JOIN_SECONDS, LIMIT_CONCURRENCY
 from mlx_router.lock import InstanceAlreadyRunning, acquire_instance_lock
 from mlx_router.queue import BatchQueue
 from mlx_router.schemes.config import (
@@ -108,7 +108,7 @@ def serve(config: Config, deps: Deps) -> int:
                 ttl_seconds=config.ttl_seconds,
                 max_tokens=config.max_queue_tokens,
                 max_input_tokens=config.max_input_tokens,
-                batch_max_tokens=config.max_input_tokens,
+                batch_max_tokens=max(BATCH_MAX_TOKENS, config.max_input_tokens),
             )
             app = create_app(config.model, queue)
             app.state.mlx_stop = stop
