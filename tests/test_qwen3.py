@@ -48,6 +48,12 @@ def test_bucket_length_rounds_up_and_stops_at_max_length():
     assert bucket_length(40, 100) == 64
     assert bucket_length(80, 100) == 100
     assert bucket_length(10, 16) == 16
+    assert bucket_length(2048, 32768) == 2048
+    assert bucket_length(2049, 32768) == 4096
+    assert bucket_length(4096, 32768) == 4096
+    assert bucket_length(4097, 32768) == 8192
+    assert bucket_length(30000, 32768) == 32768
+    assert bucket_length(2049, 3000) == 3000
 
 
 def test_embed_right_pads_to_the_bucket():

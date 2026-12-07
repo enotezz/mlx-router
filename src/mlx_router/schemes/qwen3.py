@@ -17,8 +17,11 @@ _BUCKET_EDGES = (32, 64, 128, 256, 512, 1024, 2048)
 
 
 def bucket_length(length: int, max_length: int) -> int:
-    """Smallest bucket edge at least `length`. `max_length` is always the last edge."""
     edges = [edge for edge in _BUCKET_EDGES if edge <= max_length]
+    power = 4096
+    while power <= max_length:
+        edges.append(power)
+        power *= 2
     if not edges or edges[-1] != max_length:
         edges.append(max_length)
     for edge in edges:
