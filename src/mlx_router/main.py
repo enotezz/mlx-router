@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from collections.abc import Callable
@@ -13,7 +14,7 @@ from mlx_router.budget import WeightsTooLarge, apply_memory_limits, assert_weigh
 from mlx_router.cache import resolve_snapshot
 from mlx_router.cli import Config, parse_args
 from mlx_router.engine import load_embedder
-from mlx_router.limits import LIMIT_CONCURRENCY
+from mlx_router.limits import FORCE_JOIN_SECONDS, LIMIT_CONCURRENCY
 from mlx_router.lock import InstanceAlreadyRunning, acquire_instance_lock
 from mlx_router.queue import BatchQueue
 from mlx_router.worker import run_worker
@@ -25,10 +26,12 @@ class EmbeddingServer(uvicorn.Server):
     """Handler uvicorn installs inside serve; a signal set before run is replaced."""
 
     def handle_exit(self, sig: int, frame: object) -> None:
+        super().handle_exit(sig, frame)
+        self._captured_signals.clear()
         app = self.config.app
         app.state.mlx_stop.set()
-        app.state.mlx_queue.close()
-        super().handle_exit(sig, frame)
+        if self.force_exit:
+            app.state.mlx_force.set()
 
 
 @dataclass(frozen=True)
@@ -54,7 +57,7 @@ def default_deps() -> Deps:
     return Deps(snapshot_download, mlx_embeddings, mx, serve_http)
 
 
-def serve(config: Config, argv_deps: Deps) -> int:
+def serve(config: Config, deps: Deps) -> int:
     lock_path = Path.home() / _LOCK
     try:
         lock = acquire_instance_lock(lock_path)
@@ -62,22 +65,24 @@ def serve(config: Config, argv_deps: Deps) -> int:
         print("mlx-router already running", file=sys.stderr)
         return 1
     try:
-        snapshot = resolve_snapshot(config.model, config.cache_dir, argv_deps.download)
+        snapshot = resolve_snapshot(config.model, config.cache_dir, deps.download)
         try:
             assert_weights_fit(snapshot, config.max_memory_gb)
         except WeightsTooLarge:
             print("weights exceed memory budget", file=sys.stderr)
             return 3
-        apply_memory_limits(config.max_memory_gb, argv_deps.mx_module)
-        embedder = load_embedder(snapshot, argv_deps.mlx_embeddings_module, argv_deps.mx_module)
+        apply_memory_limits(config.max_memory_gb, deps.mx_module)
+        embedder = load_embedder(snapshot, deps.mlx_embeddings_module, deps.mx_module)
         queue: BatchQueue | None = None
         worker: threading.Thread | None = None
         started = False
         stop = threading.Event()
+        force = threading.Event()
         try:
             queue = BatchQueue(ttl_seconds=config.ttl_seconds)
             app = create_app(config.model, queue)
             app.state.mlx_stop = stop
+            app.state.mlx_force = force
             app.state.mlx_queue = queue
             worker = threading.Thread(
                 target=run_worker,
@@ -87,14 +92,23 @@ def serve(config: Config, argv_deps: Deps) -> int:
             )
             worker.start()
             started = True
-            argv_deps.serve_http(app, "127.0.0.1", config.port)
+            try:
+                deps.serve_http(app, "127.0.0.1", config.port)
+            except KeyboardInterrupt:
+                return 0
             return 0
         finally:
             stop.set()
             if queue is not None:
                 queue.close()
-            if started:
-                worker.join()
+            if started and worker is not None:
+                if force.is_set():
+                    worker.join(FORCE_JOIN_SECONDS)
+                    if worker.is_alive():
+                        lock.close()
+                        os._exit(5)
+                else:
+                    worker.join()
             embedder.close()
     finally:
         lock.close()
