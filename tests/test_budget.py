@@ -35,16 +35,3 @@ def test_apply_memory_limits_uses_budget():
     assert calls["memory"] == 4 * 1024**3
     assert calls["cache"] == 256 * 1024 * 1024
     assert calls["cache"] == CACHE_LIMIT_BYTES
-
-
-def test_oversized_weights_do_not_load(tmp_path, monkeypatch):
-    (tmp_path / "model.safetensors").write_bytes(b"x" * 32)
-    loaded = []
-    monkeypatch.setitem(
-        __import__("sys").modules,
-        "mlx_embeddings",
-        type("M", (), {"load": lambda path: loaded.append(path)})(),
-    )
-    with pytest.raises(WeightsTooLarge):
-        assert_weights_fit(tmp_path, max_memory_gb=16 / 1024**3)
-    assert loaded == []

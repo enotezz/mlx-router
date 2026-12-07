@@ -11,7 +11,6 @@ import uvicorn
 
 from mlx_router.app import create_app
 from mlx_router.budget import WeightsTooLarge, apply_memory_limits, assert_weights_fit
-from mlx_router.cache import resolve_snapshot
 from mlx_router.cli import Config, parse_args
 from mlx_router.engine import load_embedder
 from mlx_router.limits import FORCE_JOIN_SECONDS, LIMIT_CONCURRENCY
@@ -66,7 +65,9 @@ def serve(config: Config, deps: Deps) -> int:
         return 1
     try:
         try:
-            snapshot = resolve_snapshot(config.model, config.cache_dir, deps.download)
+            snapshot = Path(
+                deps.download(repo_id=config.model, cache_dir=str(config.cache_dir))
+            )
             try:
                 assert_weights_fit(snapshot, config.max_memory_gb)
             except WeightsTooLarge:

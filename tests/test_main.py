@@ -14,7 +14,6 @@ from mlx_router.queue import ShuttingDown
 
 def _config(tmp_path: Path, max_memory_gb: float = 4.0) -> Config:
     return Config(
-        mode="embeddings",
         model="org/model",
         max_memory_gb=max_memory_gb,
         ttl_seconds=30.0,
@@ -59,8 +58,10 @@ def test_second_process_returns_1_without_download(tmp_path, monkeypatch, capsys
 
 def test_oversized_snapshot_returns_3_without_mlx_load(tmp_path, monkeypatch, capsys):
     _home(monkeypatch, tmp_path)
+    captured: dict = {}
 
     def download(*, repo_id: str, cache_dir: str) -> str:
+        captured["cache_dir"] = cache_dir
         snapshot = Path(cache_dir) / repo_id
         snapshot.mkdir(parents=True)
         (snapshot / "model.safetensors").write_bytes(b"x" * 4096)
@@ -87,7 +88,9 @@ def test_oversized_snapshot_returns_3_without_mlx_load(tmp_path, monkeypatch, ca
             raise AssertionError("clear")
 
     deps = Deps(download, _Mlx(), _Mx(), serve_http)
-    assert serve(_config(tmp_path, max_memory_gb=1e-6), deps) == 3
+    config = _config(tmp_path, max_memory_gb=1e-6)
+    assert serve(config, deps) == 3
+    assert captured["cache_dir"] == str(config.cache_dir)
     assert capsys.readouterr().err.strip() == "weights exceed memory budget"
 
 

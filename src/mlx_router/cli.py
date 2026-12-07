@@ -7,7 +7,6 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class Config:
-    mode: str
     model: str
     max_memory_gb: float
     ttl_seconds: float
@@ -24,11 +23,11 @@ def parse_args(argv: list[str]) -> Config:
     parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--cache-dir", type=Path, default=None)
     args = parser.parse_args(argv)
+    del args.mode
     cache_dir = args.cache_dir
     if cache_dir is None:
         cache_dir = Path.home() / ".cache" / "huggingface"
     return Config(
-        mode=args.mode,
         model=args.model,
         max_memory_gb=args.max_memory_gb,
         ttl_seconds=args.ttl_seconds,

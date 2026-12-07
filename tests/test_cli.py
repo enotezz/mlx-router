@@ -20,7 +20,7 @@ def test_spec_command_parses():
             "8081",
         ]
     )
-    assert cfg.mode == "embeddings"
+    assert not hasattr(cfg, "mode")
     assert cfg.model == "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
     assert cfg.max_memory_gb == 4
     assert cfg.ttl_seconds == 30
