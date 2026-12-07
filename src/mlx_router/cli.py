@@ -25,6 +25,7 @@ class Config:
     max_request_tokens: int = MAX_REQUEST_TOKENS
     driver: str | None = None
     query_task: str | None = None
+    project: Path | None = None
 
 
 def parse_args(argv: list[str]) -> Config:
@@ -50,7 +51,15 @@ def parse_args(argv: list[str]) -> Config:
         default=None,
         help="task sentence for rewritten queries (requires --driver)",
     )
+    parser.add_argument(
+        "--project",
+        type=Path,
+        default=None,
+        help="absolute path to an existing project directory to index for analytics",
+    )
     args = parser.parse_args(argv)
+    if args.project is not None and not (args.project.is_absolute() and args.project.is_dir()):
+        parser.error("--project must be an absolute path to an existing directory")
     if (
         args.max_input_tokens < 1
         or args.max_queue_tokens < 1
@@ -83,4 +92,5 @@ def parse_args(argv: list[str]) -> Config:
         max_request_tokens=args.max_request_tokens,
         driver=args.driver,
         query_task=args.query_task,
+        project=args.project,
     )
