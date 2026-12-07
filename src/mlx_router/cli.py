@@ -23,6 +23,8 @@ class Config:
     max_queue_tokens: int = MAX_QUEUE_TOKENS
     max_request_inputs: int = MAX_REQUEST_INPUTS
     max_request_tokens: int = MAX_REQUEST_TOKENS
+    driver: str | None = None
+    query_task: str | None = None
 
 
 def parse_args(argv: list[str]) -> Config:
@@ -37,6 +39,17 @@ def parse_args(argv: list[str]) -> Config:
     parser.add_argument("--max-queue-tokens", type=int, default=MAX_QUEUE_TOKENS)
     parser.add_argument("--max-request-inputs", type=int, default=MAX_REQUEST_INPUTS)
     parser.add_argument("--max-request-tokens", type=int, default=MAX_REQUEST_TOKENS)
+    parser.add_argument(
+        "--driver",
+        choices=("socraticode",),
+        default=None,
+        help="rewrite client input prefixes (requires --query-task)",
+    )
+    parser.add_argument(
+        "--query-task",
+        default=None,
+        help="task sentence for rewritten queries (requires --driver)",
+    )
     args = parser.parse_args(argv)
     if (
         args.max_input_tokens < 1
@@ -50,6 +63,10 @@ def parse_args(argv: list[str]) -> Config:
         )
     if args.max_queue_tokens < args.max_input_tokens:
         parser.error("--max-queue-tokens must be at least --max-input-tokens")
+    if args.query_task is not None and args.driver is None:
+        parser.error("--driver is required with --query-task")
+    if args.driver is not None and (args.query_task is None or not args.query_task.strip()):
+        parser.error("--query-task is required with --driver")
     del args.mode
     cache_dir = args.cache_dir
     if cache_dir is None:
@@ -64,4 +81,6 @@ def parse_args(argv: list[str]) -> Config:
         max_queue_tokens=args.max_queue_tokens,
         max_request_inputs=args.max_request_inputs,
         max_request_tokens=args.max_request_tokens,
+        driver=args.driver,
+        query_task=args.query_task,
     )

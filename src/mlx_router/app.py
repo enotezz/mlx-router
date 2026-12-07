@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Callable
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -86,6 +87,14 @@ async def _embed_groups(queue: BatchQueue, groups: list[list[PreparedInput]]) ->
     return vectors
 
 
+def _adapt_strings(raw: object, adapt: Callable[[str], str]) -> object | None:
+    if isinstance(raw, str):
+        return adapt(raw)
+    if isinstance(raw, list) and raw and all(isinstance(item, str) for item in raw):
+        return [adapt(item) for item in raw]
+    return None
+
+
 def create_app(
     model_id: str,
     queue: BatchQueue,
@@ -94,6 +103,7 @@ def create_app(
     *,
     max_request_inputs: int,
     max_request_tokens: int,
+    adapt: Callable[[str], str] | None = None,
 ) -> Starlette:
     tokenize_lock = threading.Lock()
 
@@ -126,6 +136,10 @@ def create_app(
             return _error("invalid input", "invalid_request_error", "invalid_input", 400)
         if not isinstance(body, dict):
             return _error("invalid input", "invalid_request_error", "invalid_input", 400)
+        if adapt is not None and "input" in body:
+            adapted = _adapt_strings(body["input"], adapt)
+            if adapted is not None:
+                body = {**body, "input": adapted}
         try:
             prepared = await asyncio.to_thread(
                 prepare_embeddings,

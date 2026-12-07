@@ -320,6 +320,60 @@ def test_models_created_is_the_load_second(tmp_path, monkeypatch):
     assert body["data"][0]["owned_by"] == "mlx-router"
 
 
+def test_serve_wires_socraticode_driver_to_embedder(tmp_path, monkeypatch):
+    _home(monkeypatch, tmp_path)
+    captured: dict = {}
+    seen: list[str] = []
+
+    def serve_http(app, _host, _port):
+        captured["response"] = TestClient(app).post(
+            "/v1/embeddings",
+            json={"model": "org/model", "input": "search_query: x"},
+        )
+
+    class _Mx:
+        def set_memory_limit(self, _nbytes: int) -> None:
+            return None
+
+        def set_cache_limit(self, _nbytes: int) -> None:
+            return None
+
+        def clear_cache(self) -> None:
+            return None
+
+    class _Embedder:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            seen.extend(texts)
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            return [[0.25, 0.5] for _row in ids]
+
+        def close(self) -> None:
+            return None
+
+        width = 2
+        max_length = 512
+        vocab_size = 100
+
+    import mlx_router.main as main_mod
+
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
+    deps = Deps(_snapshot_download(), _Mx(), serve_http)
+    config = Config(
+        model="org/model",
+        max_memory_gb=4,
+        ttl_seconds=30.0,
+        port=8081,
+        cache_dir=tmp_path / "cache",
+        driver="socraticode",
+        query_task="code",
+    )
+    assert serve(config, deps) == 0
+    assert captured["response"].status_code == 200
+    assert seen == ["Instruct: code\nQuery:x"]
+
+
 def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
     _home(monkeypatch, tmp_path)
     started = threading.Event()
