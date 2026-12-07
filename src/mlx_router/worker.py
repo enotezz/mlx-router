@@ -65,8 +65,7 @@ def run_worker(
             for job in pending:
                 try:
                     over = any(
-                        embedder.count_tokens(text) > embedder.max_length
-                        for text in job.texts
+                        embedder.count_tokens(text) > embedder.max_length for text in job.texts
                     )
                 except Exception as exc:
                     _fail(job, exc)

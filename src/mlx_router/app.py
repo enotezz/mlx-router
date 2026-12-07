@@ -70,9 +70,7 @@ async def _embed_groups(queue: BatchQueue, groups: list[list[str]]) -> list:
                 assert started is not None
                 deadline = started + queue.ttl_seconds
                 abort = threading.Event()
-                job = await asyncio.to_thread(
-                    queue.submit_waiting, group, deadline, abort
-                )
+                job = await asyncio.to_thread(queue.submit_waiting, group, deadline, abort)
             vectors.extend(await asyncio.wrap_future(job.future))
         except asyncio.CancelledError:
             if abort is not None:
