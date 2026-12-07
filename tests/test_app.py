@@ -5,6 +5,7 @@ from starlette.testclient import TestClient
 
 from mlx_router.app import create_app
 from mlx_router.queue import BatchQueue, estimate_tokens
+from mlx_router.worker import run_worker
 
 MODEL = "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
 
@@ -272,6 +273,40 @@ def test_input_list_over_batch_cap_is_split_in_order():
     assert flat == texts
     assert all(sum(estimate_tokens(text) for text in job) <= 4 for job in worker.embedded)
     assert queue.pop_batch(now=0) == []
+
+
+def test_tokenizer_long_text_is_400_and_not_embedded():
+    queue = BatchQueue(ttl_seconds=30)
+
+    class _Count:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def count_tokens(self, text: str) -> int:
+            return 3000 if text == "long" else 1
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            self.calls.append(list(texts))
+            return [[0.25, 0.5]] * len(texts)
+
+        max_length = 2048
+
+    embedder = _Count()
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
+    thread.start()
+    try:
+        response = _client(queue).post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": "long"},
+        )
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "context_length_exceeded"
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert embedder.calls == []
 
 
 def test_empty_and_too_long_are_400():

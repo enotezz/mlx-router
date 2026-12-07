@@ -1,7 +1,7 @@
 import threading
 import time
 
-from mlx_router.errors import ShuttingDown
+from mlx_router.errors import InputTooLong, ShuttingDown
 from mlx_router.queue import BatchQueue
 from mlx_router.worker import run_worker
 
@@ -10,9 +10,14 @@ class _Embedder:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
 
+    def count_tokens(self, text: str) -> int:
+        return 1
+
     def embed(self, texts: list[str]) -> list[list[float]]:
         self.calls.append(list(texts))
         return [[float(index)] for index, _text in enumerate(texts)]
+
+    max_length = 2048
 
 
 def test_worker_embeds_one_batch_then_stops():
@@ -44,10 +49,15 @@ def test_stop_fails_the_next_batch():
     release = threading.Event()
 
     class _Block:
+        def count_tokens(self, text: str) -> int:
+            return 1
+
         def embed(self, texts: list[str]) -> list[list[float]]:
             started.set()
             assert release.wait(timeout=2)
             return [[1.0]]
+
+        max_length = 2048
 
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, _Block(), stop))
@@ -84,10 +94,15 @@ def test_one_bad_job_does_not_fail_its_sibling():
     bad = queue.try_submit(["bad"], now=now)
 
     class _Flaky:
+        def count_tokens(self, text: str) -> int:
+            return 1
+
         def embed(self, texts: list[str]) -> list[list[float]]:
             if len(texts) > 1 or "bad" in texts:
                 raise RuntimeError("bad row")
             return [[1.0]]
+
+        max_length = 2048
 
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, _Flaky(), stop))
@@ -96,6 +111,36 @@ def test_one_bad_job_does_not_fail_its_sibling():
     assert str(bad.future.exception(timeout=1)) == "bad row"
     stop.set()
     thread.join(timeout=2)
+
+
+def test_overlong_tokenizer_text_skips_the_forward():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    now = time.monotonic()
+    short = queue.try_submit(["ab"], now=now)
+    long = queue.try_submit(["long"], now=now)
+
+    class _Count:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def count_tokens(self, text: str) -> int:
+            return 3000 if text == "long" else 1
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            self.calls.append(list(texts))
+            return [[0.5]] * len(texts)
+
+        max_length = 2048
+
+    embedder = _Count()
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
+    thread.start()
+    assert short.future.result(timeout=2) == [[0.5]]
+    assert isinstance(long.future.exception(timeout=1), InputTooLong)
+    stop.set()
+    thread.join(timeout=2)
+    assert embedder.calls == [["ab"]]
 
 
 def test_worker_continues_after_pop_batch_raises():

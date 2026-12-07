@@ -5,6 +5,7 @@ import time
 from concurrent.futures import InvalidStateError
 
 from mlx_router.engine import Embedder
+from mlx_router.errors import InputTooLong
 from mlx_router.queue import BatchQueue, Job
 
 
@@ -60,12 +61,21 @@ def run_worker(
                 queue.wait_for_work(stop, window_seconds)
                 continue
             pending = [job for job in batch if not job.future.done()]
-            if pending:
+            accepted: list[Job] = []
+            for job in pending:
+                if any(
+                    embedder.count_tokens(text) > embedder.max_length
+                    for text in job.texts
+                ):
+                    _fail(job, InputTooLong())
+                else:
+                    accepted.append(job)
+            if accepted:
                 try:
-                    rows = embedder.embed(_texts(pending))
-                    _assign(pending, rows)
+                    rows = embedder.embed(_texts(accepted))
+                    _assign(accepted, rows)
                 except Exception:
-                    for job in pending:
+                    for job in accepted:
                         if job.future.done():
                             continue
                         try:

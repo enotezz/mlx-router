@@ -101,10 +101,14 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
         def __init__(self, rows: list[list[float]]) -> None:
             self.text_embeds = type("E", (), {"tolist": lambda self: rows})()
 
+    class _Tok:
+        def __call__(self, _text: str, **_kwargs: object) -> dict:
+            return {"input_ids": [0]}
+
     class _Mlx:
         def load(self, snapshot_dir: object) -> tuple[object, object]:
             assert Path(str(snapshot_dir)).is_dir()
-            return object(), object()
+            return object(), _Tok()
 
         def generate(
             self,

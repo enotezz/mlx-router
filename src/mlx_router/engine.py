@@ -21,6 +21,13 @@ class Embedder:
         self._mx = mx_module
         self.max_length = max_length
 
+    def count_tokens(self, text: str) -> int:
+        encoded = self._tokenizer(text, add_special_tokens=True, truncation=False)
+        ids = encoded["input_ids"]
+        if hasattr(ids, "shape"):
+            return int(ids.shape[-1])
+        return len(ids)
+
     def embed(self, texts: list[str]) -> list[list[float]]:
         outputs = self._mlx.generate(
             self._model,
