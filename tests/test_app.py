@@ -293,3 +293,122 @@ def test_empty_and_too_long_are_400():
     assert too_long.json()["error"]["code"] == "context_length_exceeded"
     assert too_long.json()["error"]["type"] == "invalid_request_error"
     assert queue.pop_batch(now=0) == []
+
+
+def test_later_group_waits_for_a_slot_and_returns_every_vector():
+    queue = BatchQueue(ttl_seconds=5, max_requests=1, batch_max_tokens=1)
+    client = _client(queue)
+    entered = threading.Event()
+    real_wait = queue._space.wait
+
+    def wait(timeout=None):
+        entered.set()
+        return real_wait(timeout)
+
+    queue._space.wait = wait
+    result: dict = {}
+
+    def post() -> None:
+        result["response"] = client.post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": ["ab", "cd"]},
+        )
+
+    def serve() -> None:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if queue._waiting and queue._waiting[0][0].texts == ("ab",):
+                break
+            time.sleep(0.005)
+        first = queue.pop_batch(time.monotonic())
+        queue.try_submit(["blk"], time.monotonic())
+        first[0].future.set_result([[0.25, 0.5]])
+        assert entered.wait(timeout=2)
+        time.sleep(0.02)
+        busy = client.post("/v1/embeddings", json={"model": MODEL, "input": "zz"})
+        result["busy"] = busy.status_code
+        assert queue.pop_batch(time.monotonic())[0].texts == ("blk",)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if queue._waiting and queue._waiting[0][0].texts == ("cd",):
+                break
+            time.sleep(0.005)
+        second = queue.pop_batch(time.monotonic())
+        second[0].future.set_result([[0.25, 0.5]])
+
+    poster = threading.Thread(target=post)
+    server = threading.Thread(target=serve)
+    poster.start()
+    server.start()
+    poster.join(timeout=4)
+    server.join(timeout=4)
+    assert result["busy"] == 429
+    response = result["response"]
+    assert response.status_code == 200
+    assert [item["embedding"] for item in response.json()["data"]] == [[0.25, 0.5], [0.25, 0.5]]
+    assert [item["index"] for item in response.json()["data"]] == [0, 1]
+
+
+def test_later_group_expires_with_408_and_is_not_queued():
+    queue = BatchQueue(ttl_seconds=0.4, max_requests=1, batch_max_tokens=1)
+    client = _client(queue)
+    result: dict = {}
+
+    def post() -> None:
+        result["response"] = client.post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": ["ab", "cd"]},
+        )
+
+    def serve() -> None:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if queue._waiting and queue._waiting[0][0].texts == ("ab",):
+                break
+            time.sleep(0.005)
+        first = queue.pop_batch(time.monotonic())
+        queue.try_submit(["blk"], time.monotonic())
+        first[0].future.set_result([[0.25, 0.5]])
+
+    poster = threading.Thread(target=post)
+    server = threading.Thread(target=serve)
+    poster.start()
+    server.start()
+    poster.join(timeout=3)
+    server.join(timeout=3)
+    assert result["response"].status_code == 408
+    assert result["response"].json()["error"]["code"] == "timeout"
+    assert [job.texts for job in queue.pop_batch(time.monotonic())] == [("blk",)]
+
+
+def test_later_group_shutdown_is_503():
+    queue = BatchQueue(ttl_seconds=5, max_requests=1, batch_max_tokens=1)
+    client = _client(queue)
+    result: dict = {}
+
+    def post() -> None:
+        result["response"] = client.post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": ["ab", "cd"]},
+        )
+
+    def serve() -> None:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if queue._waiting and queue._waiting[0][0].texts == ("ab",):
+                break
+            time.sleep(0.005)
+        first = queue.pop_batch(time.monotonic())
+        queue.try_submit(["blk"], time.monotonic())
+        first[0].future.set_result([[0.25, 0.5]])
+        time.sleep(0.05)
+        queue.close()
+
+    poster = threading.Thread(target=post)
+    server = threading.Thread(target=serve)
+    poster.start()
+    server.start()
+    poster.join(timeout=3)
+    server.join(timeout=3)
+    assert result["response"].status_code == 503
+    assert result["response"].json()["error"]["code"] == "shutting_down"

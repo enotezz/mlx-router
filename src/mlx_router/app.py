@@ -95,11 +95,20 @@ def create_app(model_id: str, queue: BatchQueue) -> Starlette:
                 400,
             )
         vectors: list = []
-        for group in groups:
+        started: float | None = None
+        for index, group in enumerate(groups):
             try:
-                job = queue.try_submit(group, time.monotonic())
+                if index == 0:
+                    job = queue.try_submit(group, time.monotonic())
+                    started = job.accepted_at
+                else:
+                    assert started is not None
+                    deadline = started + queue.ttl_seconds
+                    job = await asyncio.to_thread(queue.submit_waiting, group, deadline)
             except Busy:
                 return _error("server busy", "server_error", "busy", 429)
+            except RequestExpired:
+                return _error("request expired", "server_error", "timeout", 408)
             except ShuttingDown:
                 return _error("shutting down", "server_error", "shutting_down", 503)
             try:
