@@ -1,6 +1,5 @@
 from pathlib import Path
 
-
 CACHE_LIMIT_BYTES = 256 * 1024 * 1024
 
 
@@ -8,9 +7,7 @@ class WeightsTooLarge(RuntimeError):
     def __init__(self, nbytes: int, limit_bytes: int) -> None:
         self.nbytes = nbytes
         self.limit_bytes = limit_bytes
-        super().__init__(
-            f"weights exceed memory budget: {nbytes} bytes > {limit_bytes} bytes"
-        )
+        super().__init__(f"weights exceed memory budget: {nbytes} bytes > {limit_bytes} bytes")
 
 
 def safetensors_nbytes(snapshot_dir: Path) -> int:

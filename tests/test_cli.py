@@ -6,13 +6,20 @@ from mlx_router.cli import parse_args
 
 
 def test_spec_command_parses():
-    cfg = parse_args([
-        "--mode", "embeddings",
-        "--model", "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ",
-        "--max-memory-gb", "4",
-        "--ttl", "30",
-        "--port", "8081",
-    ])
+    cfg = parse_args(
+        [
+            "--mode",
+            "embeddings",
+            "--model",
+            "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ",
+            "--max-memory-gb",
+            "4",
+            "--ttl",
+            "30",
+            "--port",
+            "8081",
+        ]
+    )
     assert cfg.mode == "embeddings"
     assert cfg.model == "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
     assert cfg.max_memory_gb == 4

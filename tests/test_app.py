@@ -224,9 +224,7 @@ def test_waiting_does_not_block_a_second_request():
 
     def go(text: str) -> None:
         started.wait(timeout=2)
-        done.append(
-            client.post("/v1/embeddings", json={"model": MODEL, "input": text})
-        )
+        done.append(client.post("/v1/embeddings", json={"model": MODEL, "input": text}))
 
     threads = [threading.Thread(target=go, args=(text,)) for text in ("aa", "bb")]
     for thread in threads:

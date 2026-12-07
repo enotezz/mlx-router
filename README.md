@@ -23,4 +23,4 @@ EMBEDDING_DIMENSIONS=1024
 LMSTUDIO_URL=http://127.0.0.1:8081/v1
 ```
 
-The live width check does not start the server. Start the command above, then run `MLX_ROUTER_SMOKE=1 python -m pytest -m smoke -v`. Without that variable the smoke test is skipped. `python -m pytest -m "not smoke"` runs the rest of the suite.
+The live width check does not start the server. Start the command above, then run `MLX_ROUTER_SMOKE=1 python -m pytest -m smoke -v --no-cov`. Without that variable the smoke test is skipped. `python -m pytest -m "not smoke"` runs the rest of the suite and prints branch coverage for `mlx_router`. `ruff check .` and `ruff format --check .` are the lint and format checks. Dev tools install with `pip install -e ".[dev]"`.

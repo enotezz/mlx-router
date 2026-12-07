@@ -39,9 +39,9 @@ class Deps:
 
 
 def default_deps() -> Deps:
-    from huggingface_hub import snapshot_download
     import mlx.core as mx
     import mlx_embeddings
+    from huggingface_hub import snapshot_download
 
     def serve_http(app: object, host: str, port: int) -> None:
         EmbeddingServer(uvicorn.Config(app, host=host, port=port)).run()
