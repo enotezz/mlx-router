@@ -1,4 +1,5 @@
 import threading
+import time
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -52,6 +53,7 @@ class BatchQueue:
         self.batch_max_tokens = batch_max_tokens
         self.batch_max_items = batch_max_items
         self._lock = threading.Lock()
+        self._space = threading.Condition(self._lock)
         self._waiting: deque[tuple[Job, int]] = deque()
         self._waiting_tokens = 0
         self._closed = False
@@ -78,6 +80,39 @@ class BatchQueue:
             self._waiting_tokens += job_tokens
         return job
 
+    def submit_waiting(self, texts: list[str], deadline: float) -> Job:
+        if not texts or any(text == "" for text in texts):
+            raise EmptyInput()
+        token_counts = [estimate_tokens(text) for text in texts]
+        if any(count > self.max_input_tokens for count in token_counts):
+            raise InputTooLong()
+        job_tokens = sum(token_counts)
+        if job_tokens > self.batch_max_tokens:
+            raise InputTooLong()
+        with self._space:
+            while True:
+                if self._closed:
+                    raise ShuttingDown()
+                now = time.monotonic()
+                if now >= deadline:
+                    raise RequestExpired()
+                if (
+                    len(self._waiting) < self.max_requests
+                    and self._waiting_tokens + job_tokens <= self.max_tokens
+                ):
+                    job = Job(
+                        texts=tuple(texts),
+                        accepted_at=time.monotonic(),
+                        future=Future(),
+                    )
+                    self._waiting.append((job, job_tokens))
+                    self._waiting_tokens += job_tokens
+                    return job
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RequestExpired()
+                self._space.wait(timeout=remaining)
+
     def pop_batch(self, now: float) -> list[Job]:
         expired: list[Job] = []
         batch: list[Job] = []
@@ -98,6 +133,8 @@ class BatchQueue:
                 self._waiting_tokens -= tokens
                 batch.append(job)
                 batch_tokens += tokens
+            if expired or batch:
+                self._space.notify_all()
         for job in expired:
             job.future.set_exception(RequestExpired())
         return batch
@@ -106,6 +143,7 @@ class BatchQueue:
         waiting: list[Job] = []
         with self._lock:
             self._closed = True
+            self._space.notify_all()
             while self._waiting:
                 job, _tokens = self._waiting.popleft()
                 waiting.append(job)

@@ -1,3 +1,6 @@
+import threading
+import time
+
 import pytest
 
 from mlx_router.queue import (
@@ -106,3 +109,88 @@ def test_batch_stops_at_max_tokens_without_dropping_leftovers():
     assert q.pop_batch(now=0) == [first, second]
     assert q.pop_batch(now=0) == [third]
     assert not third.future.done()
+
+
+def test_submit_waiting_returns_immediately_when_there_is_room():
+    queue = BatchQueue(ttl_seconds=30, max_requests=1)
+    job = queue.submit_waiting(["ab"], deadline=time.monotonic() + 5)
+    assert job.texts == ("ab",)
+    assert queue.pop_batch(time.monotonic()) == [job]
+
+
+def test_submit_waiting_blocks_until_pop_frees_a_slot():
+    queue = BatchQueue(ttl_seconds=30, max_requests=1, batch_max_tokens=1)
+    held = queue.try_submit(["held"], now=time.monotonic())
+    entered = threading.Event()
+    real_wait = queue._space.wait
+
+    def wait(timeout=None):
+        entered.set()
+        return real_wait(timeout)
+
+    queue._space.wait = wait
+    result: dict = {}
+
+    def waiter() -> None:
+        try:
+            result["job"] = queue.submit_waiting(["cd"], deadline=time.monotonic() + 5)
+        except Exception as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    assert entered.wait(timeout=2)
+    time.sleep(0.02)
+    assert "job" not in result
+    assert queue.pop_batch(time.monotonic()) == [held]
+    thread.join(timeout=2)
+    assert result["job"].texts == ("cd",)
+    assert [job.texts for job in queue.pop_batch(time.monotonic())] == [("cd",)]
+
+
+def test_submit_waiting_expires_without_enqueueing():
+    queue = BatchQueue(ttl_seconds=30, max_requests=1)
+    held = queue.try_submit(["held"], now=time.monotonic())
+    started = time.monotonic()
+    with pytest.raises(RequestExpired):
+        queue.submit_waiting(["cd"], deadline=started + 0.2)
+    assert time.monotonic() - started >= 0.2
+    assert queue.pop_batch(time.monotonic()) == [held]
+
+
+def test_submit_waiting_rejects_a_deadline_that_has_already_passed():
+    queue = BatchQueue(ttl_seconds=30, max_requests=2)
+    with pytest.raises(RequestExpired):
+        queue.submit_waiting(["ab"], deadline=time.monotonic() - 1)
+    assert queue.pop_batch(time.monotonic()) == []
+
+
+def test_submit_waiting_shutdown_wakes_the_waiter():
+    queue = BatchQueue(ttl_seconds=30, max_requests=1)
+    queue.try_submit(["held"], now=time.monotonic())
+    result: dict = {}
+
+    def waiter() -> None:
+        try:
+            queue.submit_waiting(["cd"], deadline=time.monotonic() + 5)
+        except Exception as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    time.sleep(0.05)
+    assert thread.is_alive()
+    queue.close()
+    thread.join(timeout=2)
+    assert isinstance(result["error"], ShuttingDown)
+    assert queue.pop_batch(time.monotonic()) == []
+
+
+def test_submit_waiting_rejects_empty_and_too_long_without_waiting():
+    queue = BatchQueue(ttl_seconds=30, max_requests=1, max_input_tokens=2, batch_max_tokens=4)
+    queue.try_submit(["held"], now=time.monotonic())
+    with pytest.raises(InputTooLong):
+        queue.submit_waiting(["abcdefghij"], deadline=time.monotonic() + 5)
+    with pytest.raises(EmptyInput):
+        queue.submit_waiting([""], deadline=time.monotonic() + 5)
+    assert [job.texts for job in queue.pop_batch(time.monotonic())] == [("held",)]
