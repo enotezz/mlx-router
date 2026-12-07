@@ -49,6 +49,7 @@ def test_reads_qwen3_shapes_and_dwq_quant(tmp_path):
     assert config.quant_bits == 4
     assert config.quant_group_size == 64
     assert config.use_sliding_window is False
+    assert config.rope_scaling is None
     assert reject_if_unservable(config, 2048) is None
 
 
@@ -126,3 +127,20 @@ def test_sliding_window_is_rejected(tmp_path):
     with pytest.raises(UnsupportedArchitecture) as raised:
         reject_if_unservable(config, 2048)
     assert str(raised.value) == "unsupported use_sliding_window"
+
+
+def test_null_rope_scaling_is_servable(tmp_path):
+    document = dict(DWQ)
+    document["rope_scaling"] = None
+    config = read_model_config(_write_config(tmp_path, document))
+    assert config.rope_scaling is None
+    assert reject_if_unservable(config, 2048) is None
+
+
+def test_rope_scaling_mapping_is_rejected(tmp_path):
+    document = dict(DWQ)
+    document["rope_scaling"] = {"type": "yarn", "factor": 2.0}
+    config = read_model_config(_write_config(tmp_path, document))
+    with pytest.raises(UnsupportedArchitecture) as raised:
+        reject_if_unservable(config, 2048)
+    assert str(raised.value) == "unsupported rope_scaling"

@@ -26,6 +26,7 @@ class ModelConfig:
     quant_bits: int | None
     quant_group_size: int | None
     use_sliding_window: bool
+    rope_scaling: object | None = None
 
 
 class SchemeMissing(Exception):
@@ -86,12 +87,15 @@ def read_model_config(path: Path) -> ModelConfig:
         quant_bits=quant_bits,
         quant_group_size=quant_group_size,
         use_sliding_window=data.get("use_sliding_window", False),
+        rope_scaling=data.get("rope_scaling"),
     )
 
 
 def reject_if_unservable(config: ModelConfig, max_input_tokens: int) -> None:
     if config.use_sliding_window:
         raise UnsupportedArchitecture("unsupported use_sliding_window")
+    if config.rope_scaling is not None:
+        raise UnsupportedArchitecture("unsupported rope_scaling")
     model_max = config.args.max_position_embeddings
     if max_input_tokens > model_max:
         raise InputCapTooLarge(

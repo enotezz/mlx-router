@@ -587,3 +587,16 @@ def test_bad_quant_exits_4(tmp_path, monkeypatch, capsys):
     deps = _gate_deps(_configured_snapshot({"quantization": "nf4"}))
     assert serve(_config(tmp_path, max_memory_gb=4), deps) == 4
     assert "nf4" in capsys.readouterr().err
+
+
+def test_rope_scaling_exits_4(tmp_path, monkeypatch, capsys):
+    _home(monkeypatch, tmp_path)
+    document = {
+        **_SHAPE,
+        "model_type": "qwen3",
+        "max_position_embeddings": 32768,
+        "rope_scaling": {"type": "yarn"},
+    }
+    deps = _gate_deps(_configured_snapshot(document))
+    assert serve(_config(tmp_path, max_memory_gb=4), deps) == 4
+    assert "rope_scaling" in capsys.readouterr().err
