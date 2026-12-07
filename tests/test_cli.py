@@ -115,3 +115,78 @@ def test_non_positive_token_caps_exit_2(capsys):
             ]
         )
     assert negative.value.code == 2
+
+
+def test_socraticode_driver_requires_a_query_task(capsys):
+    cfg = parse_args(
+        [
+            "--mode",
+            "embeddings",
+            "--model",
+            "org/name",
+            "--driver",
+            "socraticode",
+            "--query-task",
+            "Given a code search query, retrieve relevant code snippets that answer the query",
+        ]
+    )
+    assert cfg.driver == "socraticode"
+    assert (
+        cfg.query_task
+        == "Given a code search query, retrieve relevant code snippets that answer the query"
+    )
+    spaced = parse_args(
+        [
+            "--mode",
+            "embeddings",
+            "--model",
+            "org/name",
+            "--driver",
+            "socraticode",
+            "--query-task",
+            "  code  ",
+        ]
+    )
+    assert spaced.query_task == "  code  "
+    plain = parse_args(["--mode", "embeddings", "--model", "org/name"])
+    assert plain.driver is None
+    assert plain.query_task is None
+
+    with pytest.raises(SystemExit) as missing:
+        parse_args(["--mode", "embeddings", "--model", "org/name", "--driver", "socraticode"])
+    assert missing.value.code == 2
+    assert "--query-task" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as blank:
+        parse_args(
+            [
+                "--mode",
+                "embeddings",
+                "--model",
+                "org/name",
+                "--driver",
+                "socraticode",
+                "--query-task",
+                "   ",
+            ]
+        )
+    assert blank.value.code == 2
+    assert "--query-task" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as alone:
+        parse_args(
+            [
+                "--mode",
+                "embeddings",
+                "--model",
+                "org/name",
+                "--query-task",
+                "Given a code search query, retrieve relevant code snippets that answer the query",
+            ]
+        )
+    assert alone.value.code == 2
+    assert "--driver" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as unknown:
+        parse_args(["--mode", "embeddings", "--model", "org/name", "--driver", "other"])
+    assert unknown.value.code == 2
