@@ -1,6 +1,6 @@
 .worktrees/
 .superpowers/
-docs/superpowers/
+docs/
 
 # virtualenv
 .venv/
