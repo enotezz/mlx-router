@@ -111,7 +111,10 @@ def serve(config: Config, deps: Deps) -> int:
                 ttl_seconds=config.ttl_seconds,
                 max_tokens=config.max_queue_tokens,
                 max_input_tokens=config.max_input_tokens,
-                batch_max_tokens=max(BATCH_MAX_TOKENS, config.max_input_tokens),
+                batch_max_tokens=min(
+                    max(BATCH_MAX_TOKENS, config.max_input_tokens),
+                    config.max_queue_tokens,
+                ),
             )
             app = create_app(config.model, queue)
             app.state.mlx_stop = stop

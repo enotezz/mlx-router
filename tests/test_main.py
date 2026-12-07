@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import uvicorn
+from starlette.testclient import TestClient
 
 from mlx_router.cli import Config
 from mlx_router.lock import acquire_instance_lock
@@ -147,7 +148,7 @@ def test_serve_uses_configured_token_caps(tmp_path, monkeypatch):
     queue = captured["queue"]
     assert queue.max_tokens == 400
     assert queue.max_input_tokens == 100
-    assert queue.batch_max_tokens == 2048
+    assert queue.batch_max_tokens == 400
     assert queue.batch_max_items == 16
 
 
@@ -204,6 +205,67 @@ def test_batch_budget_grows_with_the_input_cap(tmp_path, monkeypatch):
     queue = captured["queue"]
     assert queue.batch_max_tokens == 8192
     assert queue.max_input_tokens == 8192
+
+
+def test_idle_server_accepts_texts_that_sum_past_a_small_queue_cap(tmp_path, monkeypatch):
+    _home(monkeypatch, tmp_path)
+    captured: dict = {}
+    text = "a" * (300 * 4 - 3)
+
+    def download(*, repo_id: str, cache_dir: str) -> str:
+        snapshot = Path(cache_dir) / repo_id
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x")
+        return str(snapshot)
+
+    def serve_http(app, _host, _port):
+        captured["response"] = TestClient(app).post(
+            "/v1/embeddings",
+            json={"model": "org/model", "input": [text, text]},
+        )
+
+    class _Mx:
+        def set_memory_limit(self, _nbytes: int) -> None:
+            return None
+
+        def set_cache_limit(self, _nbytes: int) -> None:
+            return None
+
+        def clear_cache(self) -> None:
+            return None
+
+    class _Embedder:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            return [[0.25, 0.5] for _row in ids]
+
+        def close(self) -> None:
+            return None
+
+        width = 2
+        max_length = 512
+
+    import mlx_router.main as main_mod
+
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
+    deps = Deps(download, _Mx(), serve_http)
+    config = Config(
+        model="org/model",
+        max_memory_gb=4,
+        ttl_seconds=30.0,
+        port=8081,
+        cache_dir=tmp_path / "cache",
+        max_input_tokens=512,
+        max_queue_tokens=512,
+    )
+    assert serve(config, deps) == 0
+    response = captured["response"]
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["index"] for item in body["data"]] == [0, 1]
+    assert body["usage"]["prompt_tokens"] == 600
 
 
 def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
