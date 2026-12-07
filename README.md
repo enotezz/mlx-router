@@ -12,6 +12,8 @@ Embeddings are available. Completions are the next mode.
 pip install -e ".[dev]"
 ```
 
+`qwen3` loads from this checkout when the `mlx_router.embedding_schemes` entry-point group is missing. `pip install -e ".[dev]"` is what puts `mlx-router` on `PATH`.
+
 ```bash
 mlx-router --mode embeddings \
   --model mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ \
@@ -22,7 +24,7 @@ mlx-router --mode embeddings \
   --port 8081
 ```
 
-`--max-input-tokens` defaults to 2048. `--max-queue-tokens` defaults to 8192.
+`--max-input-tokens` is the per-text cap. It defaults to 2048 and must be at least 1. One forward holds at most `max(2048, --max-input-tokens)` estimated tokens. `--max-queue-tokens` defaults to 8192 and must be at least 1.
 
 The process binds to `127.0.0.1`. `--cache-dir` defaults to `~/.cache/huggingface`, which is this process's cache root: repos are stored directly under that directory, not under `~/.cache/huggingface/hub`. Reusing an existing hub cache means `--cache-dir ~/.cache/huggingface/hub`. A second process exits instead of loading another snapshot.
 
@@ -61,7 +63,7 @@ Install is the command in [Run](#run).
 
 The smoke test does not start the server. Start the command in [Run](#run), then run `MLX_ROUTER_SMOKE=1 python -m pytest -m smoke -v --no-cov`. Without that variable the smoke test is skipped.
 
-The oracle extra is `pip install -e ".[oracle]"` and it pulls GPL-3; the base install does not. The oracle command is `MLX_ROUTER_ORACLE=1 python -m pytest -m oracle -v --no-cov`.
+The oracle extra is `pip install -e ".[dev,oracle]"` and it pulls GPL-3; the base install does not. The oracle command is `MLX_ROUTER_ORACLE=1 python -m pytest -m oracle -v --no-cov`.
 
 ## Next
 

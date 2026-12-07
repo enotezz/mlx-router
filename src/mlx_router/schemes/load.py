@@ -14,8 +14,6 @@ def load_embedder(
     mx_module: object,
     entries: Iterable[tuple[str, type]] | None = None,
 ):
-    """Read snapshot/config.json, reject_if_unservable, scheme_for, then scheme.load.
-    Gates run before scheme.load."""
     config = read_model_config(Path(snapshot) / "config.json")
     reject_if_unservable(config, max_length)
     scheme = scheme_for(config.model_type, entries)
