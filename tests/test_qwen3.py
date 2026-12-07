@@ -17,14 +17,13 @@ class _RecordingTokenizer:
         return {"input_ids": [[4, 5]]}
 
 
-def test_tokenize_does_not_append_im_end():
+def test_tokenize_returns_the_tokenizer_rows():
     tokenizer = _RecordingTokenizer()
     embedder = Qwen3Embedder(object(), tokenizer, object(), width=4, max_length=8)
     assert embedder.tokenize(["hi"]) == [[4, 5]]
     assert tokenizer.kwargs["add_special_tokens"] is True
     assert tokenizer.kwargs["padding"] is False
     assert tokenizer.kwargs["truncation"] is False
-    assert 151645 not in embedder.tokenize(["hi"])[0]
 
 
 class _ExplodingModel:
