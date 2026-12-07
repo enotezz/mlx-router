@@ -70,6 +70,10 @@ def run_worker(
                 for job in pending:
                     try:
                         ids = embedder.tokenize(list(job.texts))
+                        if len(ids) != len(job.texts):
+                            raise RuntimeError(
+                                f"expected {len(job.texts)} token rows, got {len(ids)}"
+                            )
                         if any(len(row) > embedder.max_length for row in ids):
                             raise InputTooLong()
                     except Exception as exc:

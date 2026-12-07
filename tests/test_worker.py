@@ -279,6 +279,76 @@ def test_bad_id_row_fails_only_that_job():
     assert not thread.is_alive()
 
 
+def test_short_per_job_rows_fail_only_that_job():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    now = time.monotonic()
+    good = queue.try_submit(["ab"], now=now)
+    bad = queue.try_submit(["bad"], now=now)
+
+    class _ShortRows:
+        def __init__(self) -> None:
+            self.calls: list[list[list[int]]] = []
+
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            if len(texts) > 1:
+                raise RuntimeError("batch")
+            if texts == ["bad"]:
+                return []
+            return [[1]]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            self.calls.append([list(row) for row in ids])
+            return [[0.5] for _row in ids]
+
+        max_length = 2048
+
+    embedder = _ShortRows()
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
+    thread.start()
+    assert good.future.result(timeout=2) == [[0.5]]
+    assert str(bad.future.exception(timeout=1)) == "expected 1 token rows, got 0"
+    stop.set()
+    thread.join(timeout=2)
+    assert embedder.calls == [[[1]]]
+    assert not thread.is_alive()
+
+
+def test_extra_per_job_rows_fail_only_that_job():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    now = time.monotonic()
+    good = queue.try_submit(["ab"], now=now)
+    bad = queue.try_submit(["bad"], now=now)
+
+    class _ExtraRows:
+        def __init__(self) -> None:
+            self.calls: list[list[list[int]]] = []
+
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            if len(texts) > 1:
+                raise RuntimeError("batch")
+            if texts == ["bad"]:
+                return [[1], [1]]
+            return [[1]]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            self.calls.append([list(row) for row in ids])
+            return [[0.5] for _row in ids]
+
+        max_length = 2048
+
+    embedder = _ExtraRows()
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
+    thread.start()
+    assert good.future.result(timeout=2) == [[0.5]]
+    assert str(bad.future.exception(timeout=1)) == "expected 1 token rows, got 2"
+    stop.set()
+    thread.join(timeout=2)
+    assert embedder.calls == [[[1]]]
+    assert not thread.is_alive()
+
+
 def test_row_count_mismatch_does_not_embed_again():
     queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
     now = time.monotonic()
