@@ -106,7 +106,9 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
             assert Path(str(snapshot_dir)).is_dir()
             return object(), object()
 
-        def generate(self, _model, _tokenizer, texts: list[str]) -> _Outputs:
+        def generate(
+            self, _model, _tokenizer, texts: list[str], max_length: int | None = None
+        ) -> _Outputs:
             started.set()
             assert release.wait(timeout=2)
             return _Outputs([[0.5, 0.25] for _text in texts])
