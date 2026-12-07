@@ -1,6 +1,7 @@
 import threading
 import time
 
+from mlx_router import worker as worker_mod
 from mlx_router.errors import InputTooLong, ShuttingDown
 from mlx_router.prepare import PreparedInput
 from mlx_router.queue import BatchQueue
@@ -216,6 +217,61 @@ def test_batch_tokenizes_once_then_falls_back_per_job():
     thread.join(timeout=2)
     assert tokenize_calls == []
     assert embedder.calls == [[[1]]]
+    assert not thread.is_alive()
+
+
+def test_retry_stamp_is_set_before_the_future_completes(monkeypatch):
+    queue = BatchQueue(ttl_seconds=30)
+    now = time.monotonic()
+    good = queue.try_submit(_row(), now=now)
+    bad = queue.try_submit(_row((2,)), now=now)
+    stamps: list[int] = []
+    batches: list[int] = []
+    real_stamp = worker_mod._stamp
+    real_assign = worker_mod._assign
+    real_fail = worker_mod._fail
+
+    def stamp(jobs, started):
+        stamps.append(len(jobs))
+        return real_stamp(jobs, started)
+
+    def assign(batch, rows):
+        job = batch[0]
+        assert not job.future.done()
+        assert stamps[-1] == 1
+        assert job.embed_batch is not None
+        assert job.embed_seconds is not None
+        batches.append(job.embed_batch)
+        return real_assign(batch, rows)
+
+    def fail(job, exc):
+        assert not job.future.done()
+        assert stamps[-1] == 1
+        assert job.embed_batch is not None
+        assert job.embed_seconds is not None
+        batches.append(job.embed_batch)
+        return real_fail(job, exc)
+
+    monkeypatch.setattr(worker_mod, "_stamp", stamp)
+    monkeypatch.setattr(worker_mod, "_assign", assign)
+    monkeypatch.setattr(worker_mod, "_fail", fail)
+
+    class _Retry:
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            if len(ids) > 1 or any(row == [2] for row in ids):
+                raise RuntimeError("batch")
+            return [[1.0] for _row in ids]
+
+        max_length = 2048
+
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, _Retry(), stop))
+    thread.start()
+    assert good.future.result(timeout=2) == [1.0]
+    assert str(bad.future.exception(timeout=1)) == "batch"
+    stop.set()
+    thread.join(timeout=2)
+    assert batches[0] != batches[1]
     assert not thread.is_alive()
 
 

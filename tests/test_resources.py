@@ -1,8 +1,10 @@
 import io
 import json
 import plistlib
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import mlx_router.main as main_mod
@@ -27,6 +29,7 @@ MODEL = "org/model"
 def test_sample_fields_keep_this_pid_only():
     sample = {
         "elapsed_ns": 1_000_000_000,
+        "timestamp": "2026-12-07 10:00:00",
         "processor": {"cpu_energy": 89, "gpu_energy": 31, "combined_power": 59.4},
         "thermal_pressure": "Nominal",
         "gpu": {"freq_hz": 714.8, "idle_ratio": 0.98},
@@ -38,6 +41,7 @@ def test_sample_fields_keep_this_pid_only():
     row = sample_fields(sample, 42)
     assert row == {
         "elapsed_ns": 1_000_000_000,
+        "timestamp": "2026-12-07 10:00:00",
         "cpu_energy_mj": 89,
         "gpu_energy_mj": 31,
         "combined_power_mw": 59.4,
@@ -54,6 +58,7 @@ def test_missing_plist_keys_are_null():
     row = sample_fields({}, 42)
     assert row["cpu_energy_mj"] is None
     assert row["process_cpu_ms_per_s"] is None
+    assert row["timestamp"] is None
     assert row["pid"] == 42
 
 
@@ -67,7 +72,7 @@ def test_sample_fields_accept_the_alternate_time_keys():
 def test_powermetrics_argv_is_fixed():
     assert powermetrics_argv()[:3] == ["sudo", "-n", "powermetrics"]
     argv = powermetrics_argv()
-    assert "-s" in argv and "cpu_power,gpu_power,thermal" in argv
+    assert "-s" in argv and "cpu_power,gpu_power,thermal,tasks" in argv
     assert "-i" in argv and argv[argv.index("-i") + 1] == "1000"
     assert "-f" in argv and "plist" in argv
     assert "--show-process-gpu" in argv
@@ -76,7 +81,9 @@ def test_powermetrics_argv_is_fixed():
 
 
 def _plist(*samples: dict) -> bytes:
-    return plistlib.dumps({"samples": list(samples)})
+    if not samples:
+        return b""
+    return b"\0".join(plistlib.dumps(sample) for sample in samples) + b"\0"
 
 
 def _sample(pid: int, cpu: int) -> dict:
@@ -114,7 +121,9 @@ class _Proc:
 
 
 def _plist(*samples: dict) -> bytes:
-    return plistlib.dumps({"samples": list(samples)})
+    if not samples:
+        return b""
+    return b"\0".join(plistlib.dumps(sample) for sample in samples) + b"\0"
 
 
 def _sample(pid: int, cpu: int) -> dict:
@@ -209,14 +218,26 @@ def test_supervise_appends_samples_as_they_arrive_over_short_reads(tmp_path, mon
     assert [row["process_cpu_ms_per_s"] for row in rows] == [9, 9]
 
 
-def test_supervise_skips_an_unparseable_sample(tmp_path, monkeypatch):
-    def body(sample: dict) -> bytes:
-        dumped = _plist(sample)
-        return dumped[dumped.index(b"<array>") + len(b"<array>") : dumped.rindex(b"</array>")]
+def test_supervise_reads_nul_separated_plists_without_a_samples_key(tmp_path, monkeypatch):
+    first = _sample(999999, 10)
+    second = _sample(999999, 20)
+    data = plistlib.dumps(first) + b"\0" + plistlib.dumps(second) + b"\0"
+    assert b"<key>samples</key>" not in data
+    _argvs, _calls, _slept, rows = _supervise_with_fake_powermetrics(
+        monkeypatch, tmp_path, [], data
+    )
+    assert len(rows) == 2
+    assert [row["cpu_energy_mj"] for row in rows] == [10, 20]
+    assert rows[0]["process_cpu_ms_per_s"] == 9
+    assert not (tmp_path / "sample.plist").exists()
 
-    broken = b"\n\t\t<dict>\n\t\t\t<key>elapsed_ns</key>\n\t\t\t<bogus/>\n\t\t</dict>"
-    header = b'<?xml version="1.0"?><plist version="1.0"><dict><key>samples</key><array>'
-    data = header + body(_sample(999999, 10)) + broken + body(_sample(999999, 30))
+
+def test_supervise_skips_an_unparseable_sample(tmp_path, monkeypatch):
+    broken = (
+        b"<?xml version='1.0'?><plist version='1.0'><dict>"
+        b"<key>elapsed_ns</key><bogus/></dict></plist>"
+    )
+    data = _plist(_sample(999999, 10)) + broken + b"\0" + _plist(_sample(999999, 30))
     _argvs, _calls, _slept, rows = _supervise_with_fake_powermetrics(
         monkeypatch, tmp_path, [], data
     )
@@ -257,6 +278,68 @@ def test_supervise_reports_powermetrics_dying_after_start(tmp_path, monkeypatch,
     assert calls == ["wait"]
     assert [row["cpu_energy_mj"] for row in rows] == [10]
     assert "resource sampling stopped: exit code 3" in capsys.readouterr().err
+
+
+def _forbid_sudo(*_args, **_kwargs):
+    raise AssertionError("sudo must not run")
+
+
+def test_terminate_permission_error_kills_via_sudo_and_joins_reader(tmp_path, monkeypatch):
+    process = _Proc(_plist(_sample(999999, 11)))
+    process.pid = 5150
+    waits = {"n": 0}
+
+    def terminate() -> None:
+        process.calls.append("terminate")
+        raise PermissionError("setuid")
+
+    def wait(timeout=None):
+        process.calls.append("wait")
+        waits["n"] += 1
+        if waits["n"] == 1:
+            raise subprocess.TimeoutExpired("powermetrics", timeout)
+        process.poll_result = 0
+        return 0
+
+    process.terminate = terminate
+    process.wait = wait
+    killed: list[tuple[int, int]] = []
+
+    def sudo_kill(pid: int, sig: int) -> None:
+        killed.append((pid, int(sig)))
+        if int(sig) == signal.SIGTERM:
+            raise OSError("kill failed")
+
+    joined = {"ok": False}
+    real_thread = threading.Thread
+
+    class _Thread(real_thread):
+        def join(self, timeout=None):
+            joined["ok"] = True
+            return super().join(timeout)
+
+    monkeypatch.setattr(resources, "_sudo_kill", sudo_kill)
+    monkeypatch.setattr(resources.subprocess, "run", _forbid_sudo)
+    monkeypatch.setattr(resources.threading, "Thread", _Thread)
+    monkeypatch.setattr(resources, "launch_powermetrics", lambda: process)
+    supervise(999999, tmp_path / "resources.jsonl", sleep=lambda _seconds: None)
+    assert killed == [(5150, int(signal.SIGTERM)), (5150, int(signal.SIGKILL))]
+    assert joined["ok"] is True
+    rows = [json.loads(line) for line in (tmp_path / "resources.jsonl").read_text().splitlines()]
+    assert [row["cpu_energy_mj"] for row in rows] == [11]
+
+
+def test_exited_powermetrics_is_not_killed(tmp_path, monkeypatch):
+    process = _Proc()
+    process.poll_result = 0
+    process.pid = 5150
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(resources, "_sudo_kill", lambda pid, sig: killed.append((pid, int(sig))))
+    monkeypatch.setattr(resources.subprocess, "run", _forbid_sudo)
+    monkeypatch.setattr(resources, "launch_powermetrics", lambda: process)
+    supervise(999999, tmp_path / "resources.jsonl", sleep=lambda _seconds: None)
+    assert killed == []
+    assert process.calls == ["wait"]
 
 
 def test_start_sidecar_writes_the_header_then_spawns_a_session(tmp_path, monkeypatch):
@@ -496,19 +579,58 @@ def test_serve_without_metal_probes_starts_only_the_sidecar(tmp_path, monkeypatc
     assert started == []
 
 
-def test_sidecar_spawn_failure_does_not_fail_serve(tmp_path, monkeypatch):
+def test_sidecar_spawn_failure_does_not_fail_serve(tmp_path, monkeypatch, capsys):
     _home(monkeypatch, tmp_path)
     monkeypatch.setenv("MLX_ROUTER_ANALYTICS_ROOT", str(tmp_path / "root"))
     project = tmp_path / "realy-mono"
     project.mkdir()
+    started: list[str] = []
+    real_start = MetalSampler.start
+
+    def start(*args, **kwargs):
+        started.append("metal")
+        return real_start(*args, **kwargs)
 
     def popen(_argv, **_kwargs):
         raise OSError("spawn")
 
     monkeypatch.setattr("mlx_router.resources.subprocess.Popen", popen)
+    monkeypatch.setattr(MetalSampler, "start", start)
     monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder([]))
     deps = Deps(_snapshot_download(), _mx(), lambda _app, _host, _port: None)
     assert serve(_config(tmp_path, project), deps) == 0
+    assert started == ["metal"]
+    assert "resource sampling could not start: spawn" in capsys.readouterr().err
+    directory = package_dir(str(project), MODEL, tmp_path / "root")
+    metal = [json.loads(line) for line in (directory / "metal.jsonl").read_text().splitlines()]
+    assert metal and metal[0]["active_bytes"] == 1
+
+
+def test_resources_header_oserror_still_starts_metal(tmp_path, monkeypatch, capsys):
+    _home(monkeypatch, tmp_path)
+    monkeypatch.setenv("MLX_ROUTER_ANALYTICS_ROOT", str(tmp_path / "root"))
+    project = tmp_path / "realy-mono"
+    project.mkdir()
+    started: list[str] = []
+    real_start = MetalSampler.start
+
+    def start(*args, **kwargs):
+        started.append("metal")
+        return real_start(*args, **kwargs)
+
+    def append(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("mlx_router.resources.append_jsonl", append)
+    monkeypatch.setattr(MetalSampler, "start", start)
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder([]))
+    deps = Deps(_snapshot_download(), _mx(), lambda _app, _host, _port: None)
+    assert serve(_config(tmp_path, project), deps) == 0
+    assert started == ["metal"]
+    assert "resource sampling could not start: disk full" in capsys.readouterr().err
+    directory = package_dir(str(project), MODEL, tmp_path / "root")
+    metal = [json.loads(line) for line in (directory / "metal.jsonl").read_text().splitlines()]
+    assert metal and metal[0]["active_bytes"] == 1
 
 
 class _Embedder:

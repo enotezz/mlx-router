@@ -77,18 +77,21 @@ def run_worker(
                 try:
                     rows = embedder.embed(stored)
                 except Exception:
-                    _stamp(accepted, started)
                     for job, ids in zip(accepted, stored, strict=True):
                         if job.future.done():
                             continue
                         part_started = time.time()
                         try:
                             part = embedder.embed([ids])
-                            _assign([job], part)
                         except Exception as exc:
-                            _fail(job, exc)
-                        finally:
                             _stamp([job], part_started)
+                            _fail(job, exc)
+                        else:
+                            _stamp([job], part_started)
+                            try:
+                                _assign([job], part)
+                            except Exception as exc:
+                                _fail(job, exc)
                 else:
                     _stamp(accepted, started)
                     try:

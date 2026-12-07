@@ -85,6 +85,53 @@ def test_metal_sampler_stops(tmp_path):
     assert (tmp_path / "metal.jsonl").read_text().count("\n") == stopped_at
 
 
+def test_metal_probe_error_does_not_stop_sampling(tmp_path, capsys):
+    calls = {"n": 0}
+
+    def sample():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("probe broke")
+        return (4, 5, 6)
+
+    sampler = MetalSampler.start(tmp_path / "metal.jsonl", "org/model", sample, interval=0.01)
+    try:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and calls["n"] < 2:
+            time.sleep(0.01)
+    finally:
+        sampler.stop()
+    assert calls["n"] >= 2
+    rows = [json.loads(line) for line in (tmp_path / "metal.jsonl").read_text().splitlines()]
+    assert rows and rows[0]["active_bytes"] == 4
+    assert "metal sample failed: probe broke" in capsys.readouterr().err
+
+
+def test_metal_append_oserror_is_logged_and_sampling_continues(tmp_path, monkeypatch, capsys):
+    calls = {"n": 0}
+
+    def sample():
+        calls["n"] += 1
+        return (1, 2, 3)
+
+    def append(path, record):
+        if calls["n"] == 1:
+            raise OSError("disk")
+        append_jsonl(path, record)
+
+    monkeypatch.setattr("mlx_router.analytics.append_jsonl", append)
+    sampler = MetalSampler.start(tmp_path / "metal.jsonl", "org/model", sample, interval=0.01)
+    try:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and calls["n"] < 2:
+            time.sleep(0.01)
+    finally:
+        sampler.stop()
+    assert calls["n"] >= 2
+    assert (tmp_path / "metal.jsonl").read_text().count("\n") >= 1
+    assert "analytics append failed: disk" in capsys.readouterr().err
+
+
 MODEL = "mlx-community/Qwen3-Embedding-4B-4bit-DWQ"
 PROJECT = "/tmp/proj"
 

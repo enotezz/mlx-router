@@ -96,6 +96,9 @@ def _start_observers(config: Config, mx_module: object) -> MetalSampler | None:
     assert project is not None
     try:
         start_sidecar(project, config.model, os.getpid())
+    except OSError as exc:
+        print(f"resource sampling could not start: {exc}", file=sys.stderr)
+    try:
         return _metal_sampler(
             mx_module, package_dir(project, config.model) / "metal.jsonl", config.model
         )

@@ -6,7 +6,7 @@ import argparse
 import os
 import os.path
 import plistlib
-import re
+import signal
 import subprocess
 import sys
 import threading
@@ -22,10 +22,8 @@ POLL_SECONDS = 1.0
 START_GRACE_SECONDS = 0.5
 STOP_GRACE_SECONDS = 5.0
 READ_BYTES = 65536
-# One sample is tens of KB; a longer open tail is output that is not samples.
+# One sample is tens of KB; a longer open tail is output that is not a sample.
 TAIL_LIMIT_BYTES = 16 * 1024 * 1024
-_SAMPLES_KEY = b"<key>samples</key>"
-_ARRAY_OPEN = b"<array>"
 
 
 def _field(mapping: object, key: str) -> object:
@@ -48,6 +46,7 @@ def sample_fields(sample: dict, pid: int) -> dict:
             task = candidate
     return {
         "elapsed_ns": sample.get("elapsed_ns"),
+        "timestamp": sample.get("timestamp"),
         "cpu_energy_mj": _field(processor, "cpu_energy"),
         "gpu_energy_mj": _field(processor, "gpu_energy"),
         "combined_power_mw": _field(processor, "combined_power"),
@@ -68,7 +67,7 @@ def powermetrics_argv() -> list[str]:
         "-n",
         "powermetrics",
         "-s",
-        "cpu_power,gpu_power,thermal",
+        "cpu_power,gpu_power,thermal,tasks",
         "-i",
         "1000",
         "-f",
@@ -108,73 +107,81 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def _stop(process: subprocess.Popen) -> None:
-    if process.poll() is None:
-        process.terminate()
+def _sudo_kill(pid: int, sig: int) -> None:
+    subprocess.run(
+        ["sudo", "-n", "kill", f"-{int(sig)}", str(pid)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def _wait(process: subprocess.Popen) -> bool:
     try:
         process.wait(timeout=STOP_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+        return False
+    return True
 
 
-_PLIST_HEAD = b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">\n'
-_PLIST_TAIL = b"\n</plist>"
-_DICT_TAG = re.compile(rb"<(/?)dict\b[^>]*>")
+def _stop(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        _wait(process)
+        return
+    denied = False
+    try:
+        process.terminate()
+    except PermissionError:
+        # The sudo child is setuid root; this process cannot signal it.
+        denied = True
+        try:
+            _sudo_kill(process.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if _wait(process) or process.poll() is not None:
+        return
+    if denied:
+        try:
+            _sudo_kill(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    else:
+        try:
+            process.kill()
+        except PermissionError:
+            try:
+                _sudo_kill(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+    _wait(process)
 
 
 class _SampleReader:
-    """Cut powermetrics' never-closed plist stream into whole samples.
+    """Split powermetrics' NUL-separated plist documents into samples.
 
-    Only the open sample is retained, so memory does not grow with the run.
+    Only the incomplete tail is retained, so memory does not grow with the run.
     """
 
     def __init__(self) -> None:
         self._tail = b""
-        self._in_samples = False
-        self._depth = 0
-        self._scanned = 0
 
     def feed(self, data: bytes) -> list[dict]:
-        tail = self._tail + data
-        if not self._in_samples:
-            key = tail.find(_SAMPLES_KEY)
-            if key == -1:
-                # The key may be split across reads; keep what could be its start.
-                tail = tail[-(len(_SAMPLES_KEY) - 1) :]
-            else:
-                array = tail.find(_ARRAY_OPEN, key)
-                if array != -1:
-                    array += len(_ARRAY_OPEN)
-                    tail = tail[array:]
-                    self._in_samples = True
-                    self._scanned = 0
+        parts = (self._tail + data).split(b"\0")
+        self._tail = parts.pop()
+        if len(self._tail) > TAIL_LIMIT_BYTES:
+            self._tail = b""
         samples: list[dict] = []
-        consumed = 0
-        # Tags before _scanned are already counted; the rest may hold a tag split by a read.
-        last: tuple[int, int] | None = None
-        for tag in _DICT_TAG.finditer(tail, self._scanned):
-            end = tag.end()
-            if tag.group(1):
-                self._depth -= 1
-                if self._depth == 0:
-                    try:
-                        chunk = _PLIST_HEAD + tail[consumed:end] + _PLIST_TAIL
-                        samples.append(plistlib.loads(chunk))
-                    except (ValueError, xml.parsers.expat.ExpatError, IndexError):
-                        pass
-                    consumed = end
-            else:
-                self._depth += 1
-            last = (end, self._depth)
-        tail = tail[consumed:]
-        self._scanned = last[0] - consumed if last else 0
-        if len(tail) > TAIL_LIMIT_BYTES:
-            tail = b""
-            self._in_samples = False
-            self._depth = 0
-            self._scanned = 0
-        self._tail = tail
+        for part in parts:
+            document = part.strip()
+            if not document:
+                continue
+            try:
+                parsed = plistlib.loads(document)
+            except (ValueError, xml.parsers.expat.ExpatError, OverflowError):
+                continue
+            if isinstance(parsed, dict):
+                samples.append(parsed)
         return samples
 
 
@@ -213,8 +220,10 @@ def supervise(pid: int, jsonl_path: Path, sleep: Callable[[float], None] = time.
         else:
             sleep(TAIL_SECONDS)
     finally:
-        _stop(process)
-        pump.join(timeout=STOP_GRACE_SECONDS)
+        try:
+            _stop(process)
+        finally:
+            pump.join(timeout=STOP_GRACE_SECONDS)
 
 
 def start_sidecar(

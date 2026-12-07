@@ -180,8 +180,14 @@ def create_app(
                 print(f"analytics append failed: {exc}", file=sys.stderr)
             return response
 
-        def fail(code: str, *args: object, status: int) -> Response:
-            return respond(_error(*args, code, status), code)
+        def fail(
+            message: str,
+            type_: str,
+            code: str,
+            status: int,
+            param: str | None = None,
+        ) -> Response:
+            return respond(_error(message, type_, code, status, param), code)
 
         raw = await _read_capped(request)
         if isinstance(raw, JSONResponse):
@@ -189,9 +195,9 @@ def create_app(
         try:
             body = json.loads(raw)
         except Exception:
-            return fail("invalid_input", "invalid input", "invalid_request_error", status=400)
+            return fail("invalid input", "invalid_request_error", "invalid_input", 400)
         if not isinstance(body, dict):
-            return fail("invalid_input", "invalid input", "invalid_request_error", status=400)
+            return fail("invalid input", "invalid_request_error", "invalid_input", 400)
         # The class comes from the input before the driver rewrites it.
         kind, files = _classify(body.get("input"))
         if adapt is not None and "input" in body:
@@ -211,7 +217,7 @@ def create_app(
                 tokenize=tokenize,
             )
         except Exception:
-            return fail("internal_error", "embedding failed", "server_error", status=500)
+            return fail("embedding failed", "server_error", "internal_error", 500)
         if isinstance(prepared, RequestError):
             return respond(
                 _error(
@@ -224,26 +230,23 @@ def create_app(
         try:
             vectors = await _embed_rows(queue, list(prepared.items), jobs)
         except EmptyInput:
-            return fail(
-                "empty_input", "empty input", "invalid_request_error", 400, "input", status=400
-            )
+            return fail("empty input", "invalid_request_error", "empty_input", 400, "input")
         except Busy:
-            return fail("rate_limit_exceeded", "server busy", "rate_limit_error", status=429)
+            return fail("server busy", "rate_limit_error", "rate_limit_exceeded", 429)
         except RequestExpired:
-            return fail("timeout", "request expired", "server_error", status=408)
+            return fail("request expired", "server_error", "timeout", 408)
         except ShuttingDown:
-            return fail("shutting_down", "shutting down", "server_error", status=503)
+            return fail("shutting down", "server_error", "shutting_down", 503)
         except InputTooLong:
             return fail(
-                "context_length_exceeded",
                 "context length exceeded",
                 "invalid_request_error",
+                "context_length_exceeded",
                 400,
                 "input",
-                status=400,
             )
         except Exception:
-            return fail("internal_error", "embedding failed", "server_error", status=500)
+            return fail("embedding failed", "server_error", "internal_error", 500)
         encoded = encode_embeddings(
             vectors,
             dimensions=prepared.dimensions,

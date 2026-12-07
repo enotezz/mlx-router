@@ -86,6 +86,8 @@ class MetalSampler:
                 append_jsonl(self._path, metal_record(self._model, active, cache, peak))
             except OSError as error:
                 print(f"analytics append failed: {error}", file=sys.stderr)
+            except Exception as error:
+                print(f"metal sample failed: {error}", file=sys.stderr)
             self._stop.wait(self._interval)
 
     def stop(self) -> None:

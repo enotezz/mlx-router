@@ -248,6 +248,41 @@ def test_embed_failure_is_openai_500():
     assert "secret" not in response.text
 
 
+def test_queue_empty_and_too_long_are_400_not_500():
+    queue = BatchQueue(ttl_seconds=30, max_input_tokens=10)
+
+    class _Tokens:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[] if text == "empty" else [1, 2, 3] for text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            raise AssertionError("embed")
+
+        max_length = 2
+        width = 2
+        vocab_size = 100
+
+    embedder = _Tokens()
+    _embedder, stop, thread = _start_worker(queue, embedder)
+    client = _client(queue, embedder)
+    try:
+        empty = client.post("/v1/embeddings", json={"model": MODEL, "input": "empty"})
+        too_long = client.post("/v1/embeddings", json={"model": MODEL, "input": "long"})
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+    assert empty.status_code == 400
+    error = empty.json()["error"]
+    assert error["code"] == "empty_input"
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == "input"
+    assert too_long.status_code == 400
+    error = too_long.json()["error"]
+    assert error["code"] == "context_length_exceeded"
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == "input"
+
+
 def test_body_over_4_mib_is_400():
     queue = BatchQueue(ttl_seconds=30)
     calls: list[object] = []
