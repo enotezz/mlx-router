@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -94,6 +95,7 @@ def serve(config: Config, deps: Deps) -> int:
                 _clear_mx(deps.mx_module)
                 print(str(exc), file=sys.stderr)
                 return 4
+            created = int(time.time())
         except Exception as exc:
             _clear_mx(deps.mx_module)
             print(
@@ -116,7 +118,14 @@ def serve(config: Config, deps: Deps) -> int:
                     config.max_queue_tokens,
                 ),
             )
-            app = create_app(config.model, queue)
+            app = create_app(
+                config.model,
+                queue,
+                embedder,
+                created,
+                max_request_inputs=config.max_request_inputs,
+                max_request_tokens=config.max_request_tokens,
+            )
             app.state.mlx_stop = stop
             app.state.mlx_force = force
             app.state.mlx_queue = queue

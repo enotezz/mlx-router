@@ -19,7 +19,7 @@ class _RecordingTokenizer:
 
 def test_tokenize_returns_the_tokenizer_rows():
     tokenizer = _RecordingTokenizer()
-    embedder = Qwen3Embedder(object(), tokenizer, object(), width=4, max_length=8)
+    embedder = Qwen3Embedder(object(), tokenizer, object(), width=4, max_length=8, vocab_size=128)
     assert embedder.tokenize(["hi"]) == [[4, 5]]
     assert tokenizer.kwargs["add_special_tokens"] is True
     assert tokenizer.kwargs["padding"] is False
@@ -32,7 +32,9 @@ class _ExplodingModel:
 
 
 def test_embed_rejects_overlong_ids():
-    embedder = Qwen3Embedder(_ExplodingModel(), object(), object(), width=4, max_length=2)
+    embedder = Qwen3Embedder(
+        _ExplodingModel(), object(), object(), width=4, max_length=2, vocab_size=128
+    )
     with pytest.raises(InputTooLong):
         embedder.embed([[1, 2, 3]])
 
@@ -66,7 +68,7 @@ def test_embed_right_pads_to_the_bucket():
             return mx.zeros((batch, length, 4))
 
     spy = _Spy()
-    embedder = Qwen3Embedder(spy, _PadTokenizer(), mx, width=4, max_length=2048)
+    embedder = Qwen3Embedder(spy, _PadTokenizer(), mx, width=4, max_length=2048, vocab_size=128)
     row = list(range(1, 41))
     embedder.embed([row])
     assert tuple(spy.ids.shape) == (1, 64)
@@ -113,8 +115,9 @@ def test_load_evaluates_parameters_before_compile(tmp_path, monkeypatch):
         quant_group_size=None,
         use_sliding_window=False,
     )
-    Qwen3Scheme().load(snapshot, config, max_length=64, mx_module=_Mx())
+    embedder = Qwen3Scheme().load(snapshot, config, max_length=64, mx_module=_Mx())
     assert order == [("eval",), ("compile",)]
+    assert embedder.vocab_size == config.args.vocab_size
     assert all(kwargs.get("shapeless") is not True for kwargs in compile_kwargs)
 
 
@@ -128,7 +131,9 @@ def test_compiled_bucket_matches_eager_forward():
         def __call__(self, *args, **kwargs):
             raise AssertionError("embed must call _forward")
 
-    embedder = Qwen3Embedder(_Unused(), _PadTokenizer(), mx, width=32, max_length=64)
+    embedder = Qwen3Embedder(
+        _Unused(), _PadTokenizer(), mx, width=32, max_length=64, vocab_size=128
+    )
     embedder._forward = mx.compile(lambda ids, mask: model(ids, mask))
 
     def eager_vector(ids: list[int]) -> list[float]:
@@ -176,7 +181,7 @@ def test_right_pad_matches_the_unpadded_row():
         max_position_embeddings=64,
     )
     model = Qwen3Model(args)
-    embedder = Qwen3Embedder(model, _PadTokenizer(), mx, width=32, max_length=64)
+    embedder = Qwen3Embedder(model, _PadTokenizer(), mx, width=32, max_length=64, vocab_size=128)
     short = [1, 2, 3]
     long = [4, 5, 6, 7, 8]
     alone = embedder.embed([short])[0]
@@ -484,6 +489,6 @@ def test_close_drops_the_module_and_clears_cache(monkeypatch):
         "mlx_router.schemes.qwen3.gc.collect",
         lambda: calls.append("gc.collect"),
     )
-    embedder = Qwen3Embedder(object(), object(), _Mx(), width=4, max_length=8)
+    embedder = Qwen3Embedder(object(), object(), _Mx(), width=4, max_length=8, vocab_size=128)
     embedder.close()
     assert calls == ["clear_cache", "gc.collect"]

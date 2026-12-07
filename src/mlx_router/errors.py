@@ -18,5 +18,5 @@ class ShuttingDown(Exception):
     pass
 
 
-def openai_error(message: str, type_: str, code: str) -> dict:
-    return {"error": {"message": message, "type": type_, "code": code}}
+def openai_error(message: str, type_: str, code: str, param: str | None = None) -> dict:
+    return {"error": {"message": message, "type": type_, "code": code, "param": param}}

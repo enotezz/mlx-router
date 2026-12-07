@@ -18,6 +18,7 @@ from mlx_router.limits import (
     MAX_QUEUE_TOKENS,
     MAX_REQUESTS,
 )
+from mlx_router.prepare import PreparedInput
 
 
 def estimate_tokens(text: str) -> int:
@@ -26,7 +27,7 @@ def estimate_tokens(text: str) -> int:
 
 @dataclass
 class Job:
-    texts: tuple[str, ...]
+    rows: tuple[tuple[int, ...], ...]
     accepted_at: float
     future: Future
     abort: threading.Event | None = None
@@ -55,41 +56,39 @@ class BatchQueue:
         self._waiting_tokens = 0
         self._closed = False
 
-    def _token_counts(self, texts: list[str]) -> list[int]:
-        if not texts or any(text == "" for text in texts):
+    def _checked(self, items: list[PreparedInput]) -> tuple[tuple[tuple[int, ...], ...], int]:
+        if not items or any(not item.ids or item.weight < 1 for item in items):
             raise EmptyInput()
-        token_counts = [estimate_tokens(text) for text in texts]
-        if any(count > self.max_input_tokens for count in token_counts):
+        if any(item.weight > self.max_input_tokens for item in items):
             raise InputTooLong()
-        return token_counts
-
-    def _checked(self, texts: list[str]) -> tuple[tuple[str, ...], int]:
-        token_counts = self._token_counts(texts)
-        job_tokens = sum(token_counts)
-        if len(texts) > self.batch_max_items or job_tokens > self.batch_max_tokens:
+        job_tokens = sum(item.weight for item in items)
+        if len(items) > self.batch_max_items or job_tokens > self.batch_max_tokens:
             raise InputTooLong()
-        return tuple(texts), job_tokens
+        return tuple(item.ids for item in items), job_tokens
 
-    def split(self, texts: list[str]) -> list[list[str]]:
-        token_counts = self._token_counts(texts)
-        groups: list[list[str]] = []
-        current: list[str] = []
+    def split(self, items: list[PreparedInput]) -> list[list[PreparedInput]]:
+        if not items or any(not item.ids or item.weight < 1 for item in items):
+            raise EmptyInput()
+        if any(item.weight > self.max_input_tokens for item in items):
+            raise InputTooLong()
+        groups: list[list[PreparedInput]] = []
+        current: list[PreparedInput] = []
         current_tokens = 0
-        for text, tokens in zip(texts, token_counts, strict=True):
+        for item in items:
             if current and (
                 len(current) >= self.batch_max_items
-                or current_tokens + tokens > self.batch_max_tokens
+                or current_tokens + item.weight > self.batch_max_tokens
             ):
                 groups.append(current)
                 current = []
                 current_tokens = 0
-            current.append(text)
-            current_tokens += tokens
+            current.append(item)
+            current_tokens += item.weight
         groups.append(current)
         return groups
 
-    def try_submit(self, texts: list[str], now: float) -> Job:
-        checked, job_tokens = self._checked(texts)
+    def try_submit(self, items: list[PreparedInput], now: float) -> Job:
+        checked, job_tokens = self._checked(items)
         with self._lock:
             if self._closed:
                 raise ShuttingDown()
@@ -98,7 +97,7 @@ class BatchQueue:
                 or self._waiting_tokens + job_tokens > self.max_tokens
             ):
                 raise Busy()
-            job = Job(texts=checked, accepted_at=now, future=Future())
+            job = Job(rows=checked, accepted_at=now, future=Future())
             self._waiting.append((job, job_tokens))
             self._waiting_tokens += job_tokens
             self._work.set()
@@ -106,11 +105,11 @@ class BatchQueue:
 
     def submit_waiting(
         self,
-        texts: list[str],
+        items: list[PreparedInput],
         deadline: float,
         abort: threading.Event | None = None,
     ) -> Job:
-        checked, job_tokens = self._checked(texts)
+        checked, job_tokens = self._checked(items)
         with self._space:
             while True:
                 if self._closed:
@@ -125,7 +124,7 @@ class BatchQueue:
                     if abort is not None and abort.is_set():
                         raise RequestExpired()
                     job = Job(
-                        texts=checked,
+                        rows=checked,
                         accepted_at=time.monotonic(),
                         future=Future(),
                         abort=abort,
@@ -186,9 +185,9 @@ class BatchQueue:
             batch_items = 0
             while self._waiting:
                 job, tokens = self._waiting[0]
-                text_count = len(job.texts)
+                row_count = len(job.rows)
                 if (
-                    batch_items + text_count > self.batch_max_items
+                    batch_items + row_count > self.batch_max_items
                     or batch_tokens + tokens > self.batch_max_tokens
                 ):
                     break
@@ -196,7 +195,7 @@ class BatchQueue:
                 self._waiting_tokens -= tokens
                 batch.append(job)
                 batch_tokens += tokens
-                batch_items += text_count
+                batch_items += row_count
             if expired or batch:
                 self._space.notify_all()
         for job in expired:
