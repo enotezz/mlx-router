@@ -10,12 +10,14 @@ from pathlib import Path
 
 import uvicorn
 
+from mlx_router.analytics import MetalSampler, package_dir
 from mlx_router.app import create_app
 from mlx_router.budget import WeightsTooLarge, apply_memory_limits, assert_weights_fit
 from mlx_router.cli import Config, parse_args
 from mlx_router.limits import FORCE_JOIN_SECONDS, LIMIT_CONCURRENCY
 from mlx_router.lock import InstanceAlreadyRunning, acquire_instance_lock
 from mlx_router.queue import BatchQueue
+from mlx_router.resources import start_sidecar
 from mlx_router.schemes.config import (
     InputCapTooLarge,
     QuantUnsupported,
@@ -70,6 +72,29 @@ def _clear_mx(mx_module: object) -> None:
         clear_cache()
 
 
+_METAL_PROBES = ("get_active_memory", "get_cache_memory", "get_peak_memory")
+
+
+def _metal_sampler(mx_module: object, path: Path, model: str) -> MetalSampler | None:
+    metal = getattr(mx_module, "metal", None)
+    probes = [getattr(metal, name, None) for name in _METAL_PROBES]
+    if any(probe is None for probe in probes):
+        return None
+    return MetalSampler.start(path, model, lambda: tuple(probe() for probe in probes))
+
+
+def _start_observers(config: Config, mx_module: object) -> MetalSampler | None:
+    project = str(config.project)
+    try:
+        start_sidecar(project, config.model, os.getpid())
+        return _metal_sampler(
+            mx_module, package_dir(project, config.model) / "metal.jsonl", config.model
+        )
+    except OSError as exc:
+        print(f"resource sampling could not start: {exc}", file=sys.stderr)
+        return None
+
+
 def serve(config: Config, deps: Deps) -> int:
     lock_path = Path.home() / _LOCK
     try:
@@ -97,6 +122,7 @@ def serve(config: Config, deps: Deps) -> int:
                 print(str(exc), file=sys.stderr)
                 return 4
             created = int(time.time())
+            metal = _start_observers(config, deps.mx_module) if config.project is not None else None
         except Exception as exc:
             _clear_mx(deps.mx_module)
             print(
@@ -152,6 +178,8 @@ def serve(config: Config, deps: Deps) -> int:
                         os._exit(5)
                 else:
                     worker.join()
+            if metal is not None:
+                metal.stop()
             embedder.close()
     finally:
         lock.close()
