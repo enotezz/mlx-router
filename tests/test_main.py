@@ -154,7 +154,7 @@ def test_serve_uses_configured_token_caps(tmp_path, monkeypatch):
     assert queue.batch_max_items == 16
 
 
-def test_batch_budget_grows_with_the_input_cap(tmp_path, monkeypatch):
+def test_forward_positions_do_not_grow_with_the_input_cap(tmp_path, monkeypatch):
     _home(monkeypatch, tmp_path)
     captured: dict = {}
 
@@ -420,9 +420,9 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
         assert port == 8081
         assert app is not None
         queue = captured["queue"]
-        first = queue.try_submit(PreparedInput(ids=(1,), weight=1), time.monotonic())
+        first = queue.try_submit(PreparedInput(ids=(1,)), time.monotonic())
         assert started.wait(timeout=2)
-        second = queue.try_submit(PreparedInput(ids=(1,), weight=1), time.monotonic())
+        second = queue.try_submit(PreparedInput(ids=(1,)), time.monotonic())
         server = EmbeddingServer(uvicorn.Config(app, host=host, port=port))
         server.handle_exit(signal.SIGINT, None)
         assert server.should_exit is True
@@ -448,7 +448,7 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
     assert serve(_config(tmp_path), deps) == 0
     assert signal.getsignal(signal.SIGINT) is previous
     assert isinstance(captured["second"].future.exception(timeout=1), ShuttingDown)
-    assert captured["first"].future.result(timeout=2) == [[0.5, 0.25]]
+    assert captured["first"].future.result(timeout=2) == [0.5, 0.25]
     assert cleared["n"] == 1
     assert limits["memory"] == int(4.0 * 1024**3)
     assert limits["cache"] == 256 * 1024 * 1024
@@ -561,7 +561,7 @@ def test_handle_exit_does_not_close_the_queue(tmp_path, monkeypatch):
             original_close()
 
         queue.close = wrapped_close
-        job = queue.try_submit(PreparedInput(ids=(1,), weight=1), time.monotonic())
+        job = queue.try_submit(PreparedInput(ids=(1,)), time.monotonic())
         assert started.wait(timeout=2)
         server = EmbeddingServer(uvicorn.Config(app, host=host, port=port))
         server.handle_exit(signal.SIGINT, None)
@@ -662,7 +662,7 @@ def test_force_exit_does_not_unload_a_live_worker(tmp_path, monkeypatch):
 
     def serve_http(app, host, port):
         captured["queue"].try_submit(
-            PreparedInput(ids=(1,), weight=1),
+            PreparedInput(ids=(1,)),
             time.monotonic(),
         )
         assert in_embed.wait(timeout=2)

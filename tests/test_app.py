@@ -166,7 +166,7 @@ def test_list_input_preserves_order_and_index():
 
 def test_busy_is_openai_429():
     queue = BatchQueue(ttl_seconds=30, max_requests=1)
-    queue.try_submit(PreparedInput(ids=(1,), weight=1), now=0)
+    queue.try_submit(PreparedInput(ids=(1,)), now=0)
     response = _client(queue).post(
         "/v1/embeddings",
         json={"model": MODEL, "input": "ab"},
@@ -177,7 +177,7 @@ def test_busy_is_openai_429():
     assert error["message"] == "server busy"
     assert error["type"] == "rate_limit_error"
     assert error["param"] is None
-    assert queue.pop_batch(now=0)[0].rows == ((1,),)
+    assert queue.pop_batch(now=0)[0].ids == (1,)
 
 
 def test_expired_request_is_408():
@@ -299,7 +299,7 @@ def test_waiting_does_not_block_a_second_request():
         time.sleep(0.005)
     assert len(queue._waiting) == 2
     for job in queue.pop_batch(time.monotonic()):
-        job.future.set_result([[0.25, 0.5]] * len(job.rows))
+        job.future.set_result([0.25, 0.5])
     for thread in threads:
         thread.join(timeout=2)
     assert sorted(response.status_code for response in done) == [200, 200]
@@ -310,7 +310,7 @@ def test_split_rejected_when_queue_is_full_leaves_queue_unchanged():
         ttl_seconds=30,
         max_requests=1,
     )
-    queue.try_submit(PreparedInput(ids=(1,), weight=1), now=0)
+    queue.try_submit(PreparedInput(ids=(1,)), now=0)
     response = _client(queue).post(
         "/v1/embeddings",
         json={"model": MODEL, "input": ["ab", "cd"]},
@@ -320,7 +320,7 @@ def test_split_rejected_when_queue_is_full_leaves_queue_unchanged():
     assert error["code"] == "rate_limit_exceeded"
     assert error["type"] == "rate_limit_error"
     assert error["param"] is None
-    assert [job.rows for job in queue.pop_batch(now=0)] == [((1,),)]
+    assert [job.ids for job in queue.pop_batch(now=0)] == [(1,)]
 
 
 def test_input_list_over_batch_cap_is_split_in_order():
@@ -486,24 +486,24 @@ def test_later_group_waits_for_a_slot_and_returns_every_vector():
     def serve() -> None:
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if queue._waiting and queue._waiting[0][0].rows == ((1,),):
+            if queue._waiting and queue._waiting[0][0].ids == (1,):
                 break
             time.sleep(0.005)
         first = queue.pop_batch(time.monotonic())
-        queue.try_submit(PreparedInput(ids=(9,), weight=1), time.monotonic())
-        first[0].future.set_result([[0.25, 0.5]])
+        queue.try_submit(PreparedInput(ids=(9,)), time.monotonic())
+        first[0].future.set_result([0.25, 0.5])
         assert entered.wait(timeout=2)
         time.sleep(0.02)
         busy = client.post("/v1/embeddings", json={"model": MODEL, "input": "zz"})
         result["busy"] = busy.status_code
-        assert queue.pop_batch(time.monotonic())[0].rows == ((9,),)
+        assert queue.pop_batch(time.monotonic())[0].ids == (9,)
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if queue._waiting and queue._waiting[0][0].rows == ((1,),):
+            if queue._waiting and queue._waiting[0][0].ids == (1,):
                 break
             time.sleep(0.005)
         second = queue.pop_batch(time.monotonic())
-        second[0].future.set_result([[0.25, 0.5]])
+        second[0].future.set_result([0.25, 0.5])
 
     poster = threading.Thread(target=post)
     server = threading.Thread(target=serve)
@@ -535,14 +535,14 @@ def test_later_group_expires_with_408_and_is_not_queued(monkeypatch: pytest.Monk
     def serve() -> None:
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if queue._waiting and queue._waiting[0][0].rows == ((1,),):
+            if queue._waiting and queue._waiting[0][0].ids == (1,):
                 break
             time.sleep(0.005)
         first = queue.pop_batch(time.monotonic())
-        queue.try_submit(PreparedInput(ids=(9,), weight=1), time.monotonic())
+        queue.try_submit(PreparedInput(ids=(9,)), time.monotonic())
         frozen = first[0].deadline + 1
         monkeypatch.setattr("mlx_router.queue.time.monotonic", lambda: frozen)
-        first[0].future.set_result([[0.25, 0.5]])
+        first[0].future.set_result([0.25, 0.5])
 
     poster = threading.Thread(target=post)
     server = threading.Thread(target=serve)
@@ -553,9 +553,9 @@ def test_later_group_expires_with_408_and_is_not_queued(monkeypatch: pytest.Monk
     assert result["response"].status_code == 408
     assert result["response"].json()["error"]["code"] == "timeout"
     assert "data" not in result["response"].json()
-    queued = [job.rows for job, _tokens in queue._waiting]
-    assert queued == [((9,),)]
-    assert ((1,),) not in queued
+    queued = [job.ids for job, _tokens in queue._waiting]
+    assert queued == [(9,)]
+    assert (1,) not in queued
 
 
 def test_later_group_shutdown_is_503():
@@ -583,12 +583,12 @@ def test_later_group_shutdown_is_503():
     def serve() -> None:
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if queue._waiting and queue._waiting[0][0].rows == ((1,),):
+            if queue._waiting and queue._waiting[0][0].ids == (1,):
                 break
             time.sleep(0.005)
         first = queue.pop_batch(time.monotonic())
-        queue.try_submit(PreparedInput(ids=(9,), weight=1), time.monotonic())
-        first[0].future.set_result([[0.25, 0.5]])
+        queue.try_submit(PreparedInput(ids=(9,)), time.monotonic())
+        first[0].future.set_result([0.25, 0.5])
         assert entered.wait(timeout=2)
         queue.close()
 
@@ -639,14 +639,14 @@ def test_token_ids_skip_tokenize_and_keep_the_row():
 
 def test_usage_and_the_queue_both_count_the_end_token():
     queue = BatchQueue(ttl_seconds=30)
-    seen: list[list[PreparedInput]] = []
-    original = queue.try_submit
+    seen: list[PreparedInput] = []
+    original = queue.submit
 
-    def spy(item, now, abort=None):
-        seen.append((item, now, abort))
-        return original(item, now, abort)
+    def spy(items, now, abort=None):
+        seen.extend(items)
+        return original(items, now, abort)
 
-    queue.try_submit = spy  # type: ignore[method-assign]
+    queue.submit = spy  # type: ignore[method-assign]
 
     class _End(_RecordingEmbedder):
         def tokenize(self, texts: list[str]) -> list[list[int]]:
@@ -664,8 +664,7 @@ def test_usage_and_the_queue_both_count_the_end_token():
         thread.join(timeout=2)
     assert response.status_code == 200
     assert response.json()["usage"]["prompt_tokens"] == 2
-    assert seen[0][0].weight == 2
-    assert seen[0][0].ids == (7, 99)
+    assert seen[0].ids == (7, 99)
 
 
 def test_dimensions_one_normalizes_the_prefix():
@@ -952,3 +951,4 @@ def test_same_bucket_rows_share_the_first_forward():
         thread.join(timeout=2)
     assert response.status_code == 200
     assert [item["index"] for item in response.json()["data"]] == [0, 1, 2]
+    assert embedder.calls == [[[1] * 10, [1] * 12], [[1] * 100]]

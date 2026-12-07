@@ -24,7 +24,6 @@ from mlx_router.queue import (
     Busy,
     EmptyInput,
     InputTooLong,
-    Job,
     RequestExpired,
     ShuttingDown,
 )
@@ -63,27 +62,18 @@ async def _read_capped(request: Request) -> bytes | JSONResponse:
 
 
 async def _embed_rows(queue: BatchQueue, items: list[PreparedInput]) -> list:
+    if not items:
+        return []
     abort = threading.Event()
-    jobs: list[Job] = []
     try:
-        if not items:
-            return []
-        first = queue.try_submit(items[0], time.monotonic(), abort)
-        jobs.append(first)
-        for item in items[1:]:
-            jobs.append(await asyncio.to_thread(queue.submit_waiting, item, first.deadline, abort))
-        vectors: list = []
-        for job in jobs:
-            vectors.extend(await asyncio.wrap_future(job.future))
-        return vectors
+        jobs = await asyncio.to_thread(queue.submit, items, time.monotonic(), abort)
+        return [await asyncio.wrap_future(job.future) for job in jobs]
     except asyncio.CancelledError:
         queue.note_abort(abort)
         raise
-    except (Busy, RequestExpired, ShuttingDown, InputTooLong):
-        queue.note_abort(abort)
+    except (Busy, RequestExpired, ShuttingDown, InputTooLong, EmptyInput):
         raise
     except Exception as exc:
-        queue.note_abort(abort)
         raise RuntimeError("embedding failed") from exc
 
 

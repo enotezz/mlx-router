@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import threading
 import time
 from collections import deque
@@ -25,9 +27,9 @@ from mlx_router.prepare import PreparedInput
 
 @dataclass
 class Job:
-    rows: tuple[tuple[int, ...], ...]
+    ids: tuple[int, ...]
     deadline: float
-    future: Future
+    future: Future[list[float]]
     abort: threading.Event | None = None
 
 
@@ -58,13 +60,47 @@ class BatchQueue:
         self._waiting_tokens = 0
         self._closed = False
 
-    def _checked(self, item: PreparedInput) -> tuple[tuple[tuple[int, ...], ...], int]:
+    def _checked(self, item: PreparedInput) -> int:
         if not item.ids:
             raise EmptyInput()
         tokens = len(item.ids)
         if tokens > self.max_input_tokens:
             raise InputTooLong()
-        return (item.ids,), tokens
+        return tokens
+
+    def _fits(self, tokens: int) -> bool:
+        return (
+            len(self._waiting) < self.max_requests
+            and self._waiting_tokens + tokens <= self.max_tokens
+        )
+
+    def _enqueue(
+        self,
+        ids: tuple[int, ...],
+        tokens: int,
+        deadline: float,
+        abort: threading.Event | None,
+    ) -> Job:
+        job = Job(ids=ids, deadline=deadline, future=Future(), abort=abort)
+        self._waiting.append((job, tokens))
+        self._waiting_tokens += tokens
+        return job
+
+    def _abandon(self, jobs: list[Job], exc: BaseException) -> None:
+        wanted = {id(job) for job in jobs}
+        removed: list[Job] = []
+        kept: deque[tuple[Job, int]] = deque()
+        while self._waiting:
+            job, tokens = self._waiting.popleft()
+            if id(job) in wanted:
+                self._waiting_tokens -= tokens
+                removed.append(job)
+            else:
+                kept.append((job, tokens))
+        self._waiting = kept
+        self._space.notify_all()
+        for job in removed:
+            self._complete(job, exc)
 
     def try_submit(
         self,
@@ -72,25 +108,58 @@ class BatchQueue:
         now: float,
         abort: threading.Event | None = None,
     ) -> Job:
-        checked, job_tokens = self._checked(item)
+        job_tokens = self._checked(item)
         with self._lock:
             if self._closed:
                 raise ShuttingDown()
-            if (
-                len(self._waiting) >= self.max_requests
-                or self._waiting_tokens + job_tokens > self.max_tokens
-            ):
+            if not self._fits(job_tokens):
                 raise Busy()
-            job = Job(
-                rows=checked,
-                deadline=now + self.ttl_seconds,
-                future=Future(),
-                abort=abort,
-            )
-            self._waiting.append((job, job_tokens))
-            self._waiting_tokens += job_tokens
+            job = self._enqueue(item.ids, job_tokens, now + self.ttl_seconds, abort)
             self._work.set()
         return job
+
+    def submit(
+        self,
+        items: list[PreparedInput],
+        now: float,
+        abort: threading.Event | None = None,
+    ) -> list[Job]:
+        specs = [(item.ids, self._checked(item)) for item in items]
+        if not specs:
+            return []
+        deadline = now + self.ttl_seconds
+        admitted: list[Job] = []
+        with self._space:
+            try:
+                if self._closed:
+                    raise ShuttingDown()
+                if not self._fits(specs[0][1]):
+                    raise Busy()
+                if abort is not None and abort.is_set():
+                    raise RequestExpired()
+                while specs:
+                    if not self._fits(specs[0][1]):
+                        self._work.set()
+                        while not self._fits(specs[0][1]):
+                            if self._closed:
+                                raise ShuttingDown()
+                            if abort is not None and abort.is_set():
+                                raise RequestExpired()
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise RequestExpired()
+                            self._space.wait(timeout=remaining)
+                        if self._closed:
+                            raise ShuttingDown()
+                        if (abort is not None and abort.is_set()) or time.monotonic() >= deadline:
+                            raise RequestExpired()
+                    ids, tokens = specs.pop(0)
+                    admitted.append(self._enqueue(ids, tokens, deadline, abort))
+                self._work.set()
+            except (RequestExpired, ShuttingDown) as exc:
+                self._abandon(admitted, exc)
+                raise
+        return admitted
 
     def submit_waiting(
         self,
@@ -98,7 +167,7 @@ class BatchQueue:
         deadline: float,
         abort: threading.Event | None = None,
     ) -> Job:
-        checked, job_tokens = self._checked(item)
+        job_tokens = self._checked(item)
         with self._space:
             while True:
                 if self._closed:
@@ -106,20 +175,10 @@ class BatchQueue:
                 now = time.monotonic()
                 if now >= deadline:
                     raise RequestExpired()
-                if (
-                    len(self._waiting) < self.max_requests
-                    and self._waiting_tokens + job_tokens <= self.max_tokens
-                ):
+                if self._fits(job_tokens):
                     if abort is not None and abort.is_set():
                         raise RequestExpired()
-                    job = Job(
-                        rows=checked,
-                        deadline=deadline,
-                        future=Future(),
-                        abort=abort,
-                    )
-                    self._waiting.append((job, job_tokens))
-                    self._waiting_tokens += job_tokens
+                    job = self._enqueue(item.ids, job_tokens, deadline, abort)
                     self._work.set()
                     return job
                 if abort is not None and abort.is_set():
@@ -171,23 +230,17 @@ class BatchQueue:
                     kept.append((job, tokens))
             self._waiting = kept
             if self._waiting:
-                job, tokens = self._waiting.popleft()
+                head, tokens = self._waiting.popleft()
                 self._waiting_tokens -= tokens
-                batch.append(job)
-                width = self.bucket(len(job.rows[0]))
-                count = 1
+                width = self.bucket(len(head.ids))
+                limit = max(1, min(self.batch_max_items, self.forward_max_positions // width))
+                batch.append(head)
                 skipped: deque[tuple[Job, int]] = deque()
                 while self._waiting:
                     nxt, nxt_tokens = self._waiting.popleft()
-                    nxt_width = self.bucket(len(nxt.rows[0]))
-                    if (
-                        nxt_width == width
-                        and count + 1 <= self.batch_max_items
-                        and (count + 1) * width <= self.forward_max_positions
-                    ):
+                    if len(batch) < limit and self.bucket(len(nxt.ids)) == width:
                         self._waiting_tokens -= nxt_tokens
                         batch.append(nxt)
-                        count += 1
                     else:
                         skipped.append((nxt, nxt_tokens))
                 self._waiting = skipped

@@ -24,7 +24,7 @@ mlx-router --mode embeddings \
   --port 8081
 ```
 
-`--max-input-tokens` is the per-input cap (default 8192). `--max-queue-tokens` defaults to 8192. `--max-request-inputs` defaults to 2048. `--max-request-tokens` defaults to 300000. Each flag must be at least 1. One forward holds at most `min(max(2048, --max-input-tokens), --max-queue-tokens)` of admission weight.
+`--max-input-tokens` is the per-input cap (default 8192). `--max-queue-tokens` defaults to 8192. `--max-request-inputs` defaults to 2048. `--max-request-tokens` defaults to 300000. Each flag must be at least 1. One forward is rows of one length bucket, at most 16 rows and 4096 padded positions; the oldest row runs alone when its bucket is wider.
 
 The process binds to `127.0.0.1`. `--cache-dir` defaults to `~/.cache/huggingface`, which is this process's cache root: repos are stored directly under that directory, not under `~/.cache/huggingface/hub`. Reusing an existing hub cache means `--cache-dir ~/.cache/huggingface/hub`. A second process exits instead of loading another snapshot.
 

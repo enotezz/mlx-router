@@ -17,14 +17,14 @@ from mlx_router.queue import (
 
 def _item(text: str) -> PreparedInput:
     if text == "":
-        return PreparedInput(ids=(), weight=1)
-    return PreparedInput(ids=(1,), weight=1)
+        return PreparedInput(ids=())
+    return PreparedInput(ids=(1,))
 
 
-def test_queue_weight_is_id_length_not_the_weight_field():
+def test_queue_weight_is_id_length():
     queue = BatchQueue(ttl_seconds=30)
-    job = queue.try_submit(PreparedInput(ids=(1, 2, 3, 4), weight=1), now=0)
-    assert job.rows == ((1, 2, 3, 4),)
+    job = queue.try_submit(PreparedInput(ids=(1, 2, 3, 4)), now=0)
+    assert job.ids == (1, 2, 3, 4)
     assert job.deadline == 30
     assert queue._waiting_tokens == 4
 
@@ -32,17 +32,17 @@ def test_queue_weight_is_id_length_not_the_weight_field():
 def test_later_row_keeps_the_request_deadline():
     queue = BatchQueue(ttl_seconds=10)
     now = time.monotonic()
-    first = queue.try_submit(PreparedInput(ids=(1,), weight=1), now=now)
+    first = queue.try_submit(PreparedInput(ids=(1,)), now=now)
     second = queue.submit_waiting(
-        PreparedInput(ids=(1, 1), weight=99),
+        PreparedInput(ids=(1, 1)),
         deadline=first.deadline,
     )
     assert second.deadline == first.deadline == now + 10
     assert queue.pop_batch(now=now + 9) == [first, second]
 
     expired = BatchQueue(ttl_seconds=10)
-    early = expired.try_submit(PreparedInput(ids=(1,), weight=1), now=now)
-    late = expired.submit_waiting(PreparedInput(ids=(1,), weight=1), deadline=early.deadline)
+    early = expired.try_submit(PreparedInput(ids=(1,)), now=now)
+    late = expired.submit_waiting(PreparedInput(ids=(1,)), deadline=early.deadline)
     assert expired.pop_batch(now=now + 10) == []
     assert isinstance(early.future.exception(timeout=0), RequestExpired)
     assert isinstance(late.future.exception(timeout=0), RequestExpired)
@@ -51,9 +51,9 @@ def test_later_row_keeps_the_request_deadline():
 def test_note_abort_drops_every_waiting_row_of_the_request():
     queue = BatchQueue(ttl_seconds=30, max_tokens=100)
     abort = threading.Event()
-    first = queue.try_submit(PreparedInput(ids=(1,), weight=1), now=0, abort=abort)
-    second = queue.try_submit(PreparedInput(ids=(1, 1), weight=1), now=0, abort=abort)
-    other = queue.try_submit(PreparedInput(ids=(9,), weight=1), now=0)
+    first = queue.try_submit(PreparedInput(ids=(1,)), now=0, abort=abort)
+    second = queue.try_submit(PreparedInput(ids=(1, 1)), now=0, abort=abort)
+    other = queue.try_submit(PreparedInput(ids=(9,)), now=0)
     queue.note_abort(abort)
     assert isinstance(first.future.exception(timeout=0), RequestExpired)
     assert isinstance(second.future.exception(timeout=0), RequestExpired)
@@ -63,8 +63,8 @@ def test_note_abort_drops_every_waiting_row_of_the_request():
 def test_note_abort_leaves_a_popped_row():
     queue = BatchQueue(ttl_seconds=30, batch_max_items=1)
     abort = threading.Event()
-    popped = queue.try_submit(PreparedInput(ids=(1,), weight=1), now=0, abort=abort)
-    waiting = queue.try_submit(PreparedInput(ids=(1,), weight=1), now=0, abort=abort)
+    popped = queue.try_submit(PreparedInput(ids=(1,)), now=0, abort=abort)
+    waiting = queue.try_submit(PreparedInput(ids=(1,)), now=0, abort=abort)
     assert queue.pop_batch(now=0) == [popped]
     queue.note_abort(abort)
     assert not popped.future.done()
@@ -73,35 +73,35 @@ def test_note_abort_leaves_a_popped_row():
 
 def test_pop_takes_the_oldest_bucket_only():
     queue = BatchQueue(ttl_seconds=30, max_input_tokens=2048)
-    long = queue.try_submit(PreparedInput(ids=(1,) * 1000, weight=1), now=0)
-    short = queue.try_submit(PreparedInput(ids=(1,) * 10, weight=1), now=0)
-    also = queue.try_submit(PreparedInput(ids=(1,) * 12, weight=1), now=0)
+    long = queue.try_submit(PreparedInput(ids=(1,) * 1000), now=0)
+    short = queue.try_submit(PreparedInput(ids=(1,) * 10), now=0)
+    also = queue.try_submit(PreparedInput(ids=(1,) * 12), now=0)
     assert queue.pop_batch(now=0) == [long]
     assert queue.pop_batch(now=0) == [short, also]
 
 
 def test_same_bucket_rows_from_two_requests_share_a_forward():
     queue = BatchQueue(ttl_seconds=30, max_input_tokens=2048)
-    older = queue.try_submit(PreparedInput(ids=(1,) * 40, weight=1), now=0)
-    newer = queue.try_submit(PreparedInput(ids=(8,) * 50, weight=1), now=1)
+    older = queue.try_submit(PreparedInput(ids=(1,) * 40), now=0)
+    newer = queue.try_submit(PreparedInput(ids=(8,) * 50), now=1)
     assert queue.pop_batch(now=1) == [older, newer]
 
 
 def test_forward_stops_at_16_rows_and_4096_positions():
     wide = BatchQueue(ttl_seconds=30, bucket=lambda _length: 512)
-    rows = [wide.try_submit(PreparedInput(ids=(1,), weight=1), now=0) for _ in range(9)]
+    rows = [wide.try_submit(PreparedInput(ids=(1,)), now=0) for _ in range(9)]
     assert wide.pop_batch(now=0) == rows[:8]
     assert wide.pop_batch(now=0) == rows[8:]
     many = BatchQueue(ttl_seconds=30, bucket=lambda _length: 32)
-    shorts = [many.try_submit(PreparedInput(ids=(1,), weight=1), now=0) for _ in range(17)]
+    shorts = [many.try_submit(PreparedInput(ids=(1,)), now=0) for _ in range(17)]
     assert many.pop_batch(now=0) == shorts[:16]
     assert many.pop_batch(now=0) == shorts[16:]
 
 
 def test_one_row_wider_than_4096_runs_alone():
     queue = BatchQueue(ttl_seconds=30, max_tokens=20000, bucket=lambda _length: 8192)
-    first = queue.try_submit(PreparedInput(ids=(1,) * 5000, weight=1), now=0)
-    second = queue.try_submit(PreparedInput(ids=(1,) * 5000, weight=1), now=0)
+    first = queue.try_submit(PreparedInput(ids=(1,) * 5000), now=0)
+    second = queue.try_submit(PreparedInput(ids=(1,) * 5000), now=0)
     assert queue.pop_batch(now=0) == [first]
     assert queue.pop_batch(now=0) == [second]
 
@@ -117,11 +117,11 @@ def test_busy_does_not_keep_the_request():
 
 def test_busy_on_token_budget_does_not_keep_the_request():
     q = BatchQueue(ttl_seconds=30, max_requests=64, max_tokens=2, max_input_tokens=8)
-    q.try_submit(PreparedInput(ids=(1, 1), weight=1), now=0)
+    q.try_submit(PreparedInput(ids=(1, 1)), now=0)
     with pytest.raises(Busy):
-        q.try_submit(PreparedInput(ids=(1,), weight=1), now=0)
+        q.try_submit(PreparedInput(ids=(1,)), now=0)
     batch = q.pop_batch(now=0)
-    assert [job.rows for job in batch] == [((1, 1),)]
+    assert [job.ids for job in batch] == [(1, 1)]
     assert q.pop_batch(now=0) == []
 
 
@@ -163,7 +163,7 @@ def test_close_fails_waiting_jobs_only():
 def test_input_too_long_and_empty():
     q = BatchQueue(ttl_seconds=30, max_input_tokens=2)
     with pytest.raises(InputTooLong):
-        q.try_submit(PreparedInput(ids=(1, 1, 1), weight=1), now=0)
+        q.try_submit(PreparedInput(ids=(1, 1, 1)), now=0)
     accepted = q.try_submit(_item("ab"), now=0)
     with pytest.raises(EmptyInput):
         q.try_submit(_item(""), now=0)
@@ -183,7 +183,7 @@ def test_batch_stops_at_max_items_without_dropping_leftovers():
 def test_submit_waiting_returns_immediately_when_there_is_room():
     queue = BatchQueue(ttl_seconds=30, max_requests=1)
     job = queue.submit_waiting(_item("ab"), deadline=time.monotonic() + 5)
-    assert job.rows == ((1,),)
+    assert job.ids == (1,)
     assert queue.pop_batch(time.monotonic()) == [job]
 
 
@@ -212,8 +212,8 @@ def test_submit_waiting_blocks_until_pop_frees_a_slot():
     assert "job" not in result
     assert queue.pop_batch(time.monotonic()) == [held]
     thread.join(timeout=2)
-    assert result["job"].rows == ((1,),)
-    assert [job.rows for job in queue.pop_batch(time.monotonic())] == [((1,),)]
+    assert result["job"].ids == (1,)
+    assert [job.ids for job in queue.pop_batch(time.monotonic())] == [(1,)]
 
 
 def test_submit_waiting_expires_without_enqueueing():
@@ -310,38 +310,32 @@ def test_embed_rows_submits_every_item_before_the_first_await():
 
     queue = BatchQueue(ttl_seconds=30, max_input_tokens=2048)
     items = [
-        PreparedInput(ids=(1,) * 10, weight=1),
-        PreparedInput(ids=(1,) * 100, weight=1),
-        PreparedInput(ids=(1,) * 12, weight=1),
+        PreparedInput(ids=(1,) * 10),
+        PreparedInput(ids=(1,) * 100),
+        PreparedInput(ids=(1,) * 12),
     ]
-    submitted: list[tuple[int, ...]] = []
-    real_try = queue.try_submit
-    real_wait = queue.submit_waiting
+    submitted: list[list[tuple[int, ...]]] = []
+    real_submit = queue.submit
 
-    def try_submit(item, now, abort=None):
-        submitted.append(item.ids)
-        return real_try(item, now, abort)
+    def submit(rows, now, abort=None):
+        submitted.append([item.ids for item in rows])
+        return real_submit(rows, now, abort)
 
-    def submit_waiting(item, deadline, abort=None):
-        submitted.append(item.ids)
-        return real_wait(item, deadline, abort)
-
-    queue.try_submit = try_submit  # type: ignore[method-assign]
-    queue.submit_waiting = submit_waiting  # type: ignore[method-assign]
+    queue.submit = submit  # type: ignore[method-assign]
 
     async def run() -> None:
         task = asyncio.create_task(_embed_rows(queue, items))
         deadline = time.monotonic() + 2
-        while time.monotonic() < deadline and len(submitted) < 3:
+        while time.monotonic() < deadline and not submitted:
             await asyncio.sleep(0.01)
-        assert submitted == [item.ids for item in items]
+        assert submitted == [[item.ids for item in items]]
         queued = [job for job, _tokens in queue._waiting]
-        assert [len(row) for job in queued for row in job.rows] == [10, 100, 12]
+        assert [len(job.ids) for job in queued] == [10, 100, 12]
         assert not any(job.future.done() for job in queued)
-        assert [len(job.rows[0]) for job in queue.pop_batch(time.monotonic())] == [10, 12]
-        assert [len(job.rows[0]) for job in queue.pop_batch(time.monotonic())] == [100]
+        assert [len(job.ids) for job in queue.pop_batch(time.monotonic())] == [10, 12]
+        assert [len(job.ids) for job in queue.pop_batch(time.monotonic())] == [100]
         for index, job in enumerate(queued):
-            job.future.set_result([[float(index)]])
+            job.future.set_result([float(index)])
         assert await asyncio.wait_for(task, timeout=2) == [[0.0], [1.0], [2.0]]
 
     asyncio.run(run())
@@ -366,7 +360,7 @@ def test_embed_rows_aborts_every_waiting_row_on_cancel():
         task = asyncio.create_task(
             _embed_rows(
                 queue,
-                [PreparedInput(ids=(1,), weight=1), PreparedInput(ids=(2,), weight=1)],
+                [PreparedInput(ids=(1,)), PreparedInput(ids=(2,))],
             )
         )
         while not queue._waiting:
@@ -394,10 +388,10 @@ def test_submit_waiting_rejects_empty_and_too_long_without_waiting():
     queue = BatchQueue(ttl_seconds=30, max_requests=1, max_input_tokens=2)
     queue.try_submit(_item("held"), now=time.monotonic())
     with pytest.raises(InputTooLong):
-        queue.submit_waiting(PreparedInput(ids=(1, 1, 1), weight=1), deadline=time.monotonic() + 5)
+        queue.submit_waiting(PreparedInput(ids=(1, 1, 1)), deadline=time.monotonic() + 5)
     with pytest.raises(EmptyInput):
         queue.submit_waiting(_item(""), deadline=time.monotonic() + 5)
-    assert [job.rows for job in queue.pop_batch(time.monotonic())] == [((1,),)]
+    assert [job.ids for job in queue.pop_batch(time.monotonic())] == [(1,)]
 
 
 def test_queue_exceptions_are_defined_on_errors():
@@ -466,7 +460,7 @@ def test_one_text_between_the_default_batch_and_a_raised_cap_is_queued():
         max_input_tokens=8192,
         max_tokens=8192,
     )
-    job = queue.try_submit(PreparedInput(ids=(1,) * 3000, weight=1), now=0)
+    job = queue.try_submit(PreparedInput(ids=(1,) * 3000), now=0)
     assert job.future.done() is False
 
 
@@ -475,7 +469,7 @@ def test_texts_under_the_per_text_cap_are_not_a_batch_overflow():
         ttl_seconds=30,
         max_input_tokens=512,
     )
-    rows = [queue.try_submit(PreparedInput(ids=(1,) * 200, weight=1), now=0) for _ in range(3)]
+    rows = [queue.try_submit(PreparedInput(ids=(1,) * 200), now=0) for _ in range(3)]
     assert queue.pop_batch(now=0) == rows
 
 

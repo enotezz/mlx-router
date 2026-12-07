@@ -7,8 +7,8 @@ from mlx_router.queue import BatchQueue
 from mlx_router.worker import run_worker
 
 
-def _row(ids: tuple[int, ...] = (1,), weight: int = 1) -> PreparedInput:
-    return PreparedInput(ids=ids, weight=weight)
+def _row(ids: tuple[int, ...] = (1,)) -> PreparedInput:
+    return PreparedInput(ids=ids)
 
 
 class _Embedder:
@@ -41,9 +41,9 @@ def test_worker_embeds_one_batch_then_stops():
     assert embedder.calls == [[[1], [1], [1]]]
     stop.set()
     thread.join(timeout=2)
-    assert first.future.result(timeout=1) == [[0.0]]
-    assert middle.future.result(timeout=1) == [[1.0]]
-    assert second.future.result(timeout=1) == [[2.0]]
+    assert first.future.result(timeout=1) == [0.0]
+    assert middle.future.result(timeout=1) == [1.0]
+    assert second.future.result(timeout=1) == [2.0]
     assert not thread.is_alive()
 
 
@@ -73,7 +73,7 @@ def test_stop_fails_the_next_batch():
     stop.set()
     release.set()
     thread.join(timeout=2)
-    assert first.future.result(timeout=1) == [[1.0]]
+    assert first.future.result(timeout=1) == [1.0]
     assert isinstance(second.future.exception(timeout=1), ShuttingDown)
     assert not thread.is_alive()
 
@@ -88,7 +88,7 @@ def test_cancelled_job_does_not_fail_its_sibling():
     embedder = _Embedder()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert sibling.future.result(timeout=2) == [[0.0]]
+    assert sibling.future.result(timeout=2) == [0.0]
     stop.set()
     thread.join(timeout=2)
     assert embedder.calls == [[[1]]]
@@ -114,7 +114,7 @@ def test_one_bad_job_does_not_fail_its_sibling():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, _Flaky(), stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[1.0]]
+    assert good.future.result(timeout=2) == [1.0]
     assert str(bad.future.exception(timeout=1)) == "bad row"
     stop.set()
     thread.join(timeout=2)
@@ -143,7 +143,7 @@ def test_overlong_tokenizer_text_skips_the_forward():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert short.future.result(timeout=2) == [[0.5]]
+    assert short.future.result(timeout=2) == [0.5]
     assert isinstance(long.future.exception(timeout=1), InputTooLong)
     stop.set()
     thread.join(timeout=2)
@@ -175,7 +175,7 @@ def test_tokenizer_error_fails_only_that_job():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[0.5]]
+    assert good.future.result(timeout=2) == [0.5]
     assert str(bad.future.exception(timeout=1)) == "tokenize"
     stop.set()
     thread.join(timeout=2)
@@ -210,7 +210,7 @@ def test_batch_tokenizes_once_then_falls_back_per_job():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[0.5]]
+    assert good.future.result(timeout=2) == [0.5]
     assert str(bad.future.exception(timeout=1)) == "tokenize"
     stop.set()
     thread.join(timeout=2)
@@ -244,8 +244,8 @@ def test_retry_embeds_stored_ids_without_tokenizing_again():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, _Retry(), stop))
     thread.start()
-    assert first.future.result(timeout=2) == [[1.0]]
-    assert second.future.result(timeout=2) == [[1.0]]
+    assert first.future.result(timeout=2) == [1.0]
+    assert second.future.result(timeout=2) == [1.0]
     stop.set()
     thread.join(timeout=2)
     assert tokenize_calls == []
@@ -278,7 +278,7 @@ def test_bad_id_row_fails_only_that_job():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[0.5]]
+    assert good.future.result(timeout=2) == [0.5]
     assert isinstance(bad.future.exception(timeout=1), TypeError)
     stop.set()
     thread.join(timeout=2)
@@ -313,7 +313,7 @@ def test_short_per_job_rows_fail_only_that_job():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[0.5]]
+    assert good.future.result(timeout=2) == [0.5]
     assert str(bad.future.exception(timeout=1)) == "expected 1 embeddings, got 0"
     stop.set()
     thread.join(timeout=2)
@@ -348,7 +348,7 @@ def test_extra_per_job_rows_fail_only_that_job():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert good.future.result(timeout=2) == [[0.5]]
+    assert good.future.result(timeout=2) == [0.5]
     assert str(bad.future.exception(timeout=1)) == "expected 1 embeddings, got 2"
     stop.set()
     thread.join(timeout=2)
@@ -401,7 +401,7 @@ def test_worker_continues_after_pop_batch_raises():
     embedder = _Embedder()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert job.future.result(timeout=2) == [[0.0]]
+    assert job.future.result(timeout=2) == [0.0]
     stop.set()
     thread.join(timeout=2)
     assert not thread.is_alive()
@@ -427,7 +427,7 @@ def test_worker_does_not_tokenize():
     stop = threading.Event()
     thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
     thread.start()
-    assert job.future.result(timeout=2) == [[1.0]]
+    assert job.future.result(timeout=2) == [1.0]
     stop.set()
     thread.join(timeout=2)
     assert calls["n"] == 0
