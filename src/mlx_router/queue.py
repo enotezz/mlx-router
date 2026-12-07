@@ -86,21 +86,40 @@ class BatchQueue:
         self._waiting_tokens += tokens
         return job
 
-    def _abandon(self, jobs: list[Job], exc: BaseException) -> None:
-        wanted = {id(job) for job in jobs}
+    def _detach(self, drop: Callable[[Job], bool]) -> list[Job]:
         removed: list[Job] = []
         kept: deque[tuple[Job, int]] = deque()
         while self._waiting:
             job, tokens = self._waiting.popleft()
-            if id(job) in wanted:
+            if drop(job):
                 self._waiting_tokens -= tokens
                 removed.append(job)
             else:
                 kept.append((job, tokens))
         self._waiting = kept
-        self._space.notify_all()
-        for job in removed:
-            self._complete(job, exc)
+        return removed
+
+    def _await_room(
+        self,
+        tokens: int,
+        deadline: float,
+        abort: threading.Event | None,
+    ) -> None:
+        while True:
+            if self._closed:
+                raise ShuttingDown()
+            if time.monotonic() >= deadline:
+                raise RequestExpired()
+            if self._fits(tokens):
+                if abort is not None and abort.is_set():
+                    raise RequestExpired()
+                return
+            if abort is not None and abort.is_set():
+                raise RequestExpired()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RequestExpired()
+            self._space.wait(timeout=remaining)
 
     def try_submit(
         self,
@@ -129,6 +148,8 @@ class BatchQueue:
             return []
         deadline = now + self.ttl_seconds
         admitted: list[Job] = []
+        removed: list[Job] = []
+        failed: BaseException | None = None
         with self._space:
             try:
                 if self._closed:
@@ -137,28 +158,21 @@ class BatchQueue:
                     raise Busy()
                 if abort is not None and abort.is_set():
                     raise RequestExpired()
-                while specs:
-                    if not self._fits(specs[0][1]):
+                for ids, tokens in specs:
+                    if not self._fits(tokens):
                         self._work.set()
-                        while not self._fits(specs[0][1]):
-                            if self._closed:
-                                raise ShuttingDown()
-                            if abort is not None and abort.is_set():
-                                raise RequestExpired()
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise RequestExpired()
-                            self._space.wait(timeout=remaining)
-                        if self._closed:
-                            raise ShuttingDown()
-                        if (abort is not None and abort.is_set()) or time.monotonic() >= deadline:
-                            raise RequestExpired()
-                    ids, tokens = specs.pop(0)
+                        self._await_room(tokens, deadline, abort)
                     admitted.append(self._enqueue(ids, tokens, deadline, abort))
                 self._work.set()
             except (RequestExpired, ShuttingDown) as exc:
-                self._abandon(admitted, exc)
-                raise
+                wanted = {id(job) for job in admitted}
+                removed = self._detach(lambda job: id(job) in wanted)
+                self._space.notify_all()
+                failed = exc
+        if failed is not None:
+            for job in removed:
+                self._complete(job, failed)
+            raise failed
         return admitted
 
     def submit_waiting(
@@ -167,40 +181,17 @@ class BatchQueue:
         deadline: float,
         abort: threading.Event | None = None,
     ) -> Job:
-        job_tokens = self._checked(item)
+        tokens = self._checked(item)
         with self._space:
-            while True:
-                if self._closed:
-                    raise ShuttingDown()
-                now = time.monotonic()
-                if now >= deadline:
-                    raise RequestExpired()
-                if self._fits(job_tokens):
-                    if abort is not None and abort.is_set():
-                        raise RequestExpired()
-                    job = self._enqueue(item.ids, job_tokens, deadline, abort)
-                    self._work.set()
-                    return job
-                if abort is not None and abort.is_set():
-                    raise RequestExpired()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RequestExpired()
-                self._space.wait(timeout=remaining)
+            self._await_room(tokens, deadline, abort)
+            job = self._enqueue(item.ids, tokens, deadline, abort)
+            self._work.set()
+            return job
 
     def note_abort(self, abort: threading.Event) -> None:
-        removed: list[Job] = []
         with self._lock:
             abort.set()
-            kept: deque[tuple[Job, int]] = deque()
-            while self._waiting:
-                job, tokens = self._waiting.popleft()
-                if job.abort is abort:
-                    self._waiting_tokens -= tokens
-                    removed.append(job)
-                else:
-                    kept.append((job, tokens))
-            self._waiting = kept
+            removed = self._detach(lambda job: job.abort is abort)
             self._space.notify_all()
         for job in removed:
             self._complete(job, RequestExpired())
