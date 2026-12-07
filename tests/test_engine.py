@@ -24,8 +24,14 @@ class _Mlx:
         assert snapshot_dir == Path("/snapshots/model")
         return "model", "tokenizer"
 
-    def generate(self, model: object, tokenizer: object, texts: list[str]) -> _Outputs:
-        self.generate_calls.append((model, tokenizer, list(texts)))
+    def generate(
+        self,
+        model: object,
+        tokenizer: object,
+        texts: list[str],
+        max_length: int | None = None,
+    ) -> _Outputs:
+        self.generate_calls.append((model, tokenizer, list(texts), max_length))
         return _Outputs([[1.0, 0.0], [0.0, 1.0]])
 
 
@@ -45,7 +51,7 @@ def test_load_embedder_returns_rows_and_close_clears_cache(monkeypatch):
     embedder = load_embedder(Path("/snapshots/model"), mlx, mx)
     rows = embedder.embed(["alpha", "beta"])
     assert rows == [[1.0, 0.0], [0.0, 1.0]]
-    assert mlx.generate_calls == [("model", "tokenizer", ["alpha", "beta"])]
+    assert mlx.generate_calls == [("model", "tokenizer", ["alpha", "beta"], 2048)]
     embedder.close()
     assert mx.clears == 1
     assert collected == [1]
