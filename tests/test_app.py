@@ -197,7 +197,7 @@ def test_embed_failure_is_openai_500():
         while True:
             batch = queue.pop_batch(time.monotonic())
             if batch:
-                batch[0].future.set_exception(RuntimeError("embed failed"))
+                batch[0].future.set_exception(RuntimeError("secret /tmp/weights"))
                 return
             time.sleep(0.005)
 
@@ -210,11 +210,43 @@ def test_embed_failure_is_openai_500():
     thread.join(timeout=2)
     assert response.status_code == 500
     assert response.json()["error"] == {
-        "message": "embed failed",
+        "message": "embedding failed",
         "type": "server_error",
         "code": "internal_error",
     }
     assert "Traceback" not in response.text
+    assert "secret" not in response.text
+
+
+def test_body_over_4_mib_is_413():
+    queue = BatchQueue(ttl_seconds=30)
+    calls: list[object] = []
+    original = queue.try_submit
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    queue.try_submit = spy  # type: ignore[method-assign]
+    response = _client(queue).post(
+        "/v1/embeddings",
+        content=b'{"model":"%s","input":"ab"}' % MODEL.encode() + (b" " * (4 * 1024 * 1024)),
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "request_too_large"
+    assert calls == []
+
+
+def test_more_than_128_inputs_is_400():
+    queue = BatchQueue(ttl_seconds=30)
+    response = _client(queue).post(
+        "/v1/embeddings",
+        json={"model": MODEL, "input": ["a"] * 129},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "too_many_inputs"
+    assert queue.pop_batch(time.monotonic()) == []
 
 
 def test_waiting_does_not_block_a_second_request():

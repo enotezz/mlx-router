@@ -8,7 +8,7 @@ import uvicorn
 
 from mlx_router.cli import Config
 from mlx_router.lock import acquire_instance_lock
-from mlx_router.main import Deps, EmbeddingServer, serve
+from mlx_router.main import Deps, EmbeddingServer, http_config, serve
 from mlx_router.queue import ShuttingDown
 
 
@@ -25,6 +25,13 @@ def _config(tmp_path: Path, max_memory_gb: float = 4.0) -> Config:
 
 def _home(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+
+def test_http_config_caps_concurrency():
+    config = http_config(object(), "127.0.0.1", 8081)
+    assert config.host == "127.0.0.1"
+    assert config.port == 8081
+    assert config.limit_concurrency == 8
 
 
 def test_second_process_returns_1_without_download(tmp_path, monkeypatch, capsys):

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from mlx_router.errors import openai_error
+from mlx_router.limits import MAX_BODY_BYTES, MAX_INPUT_ITEMS
 from mlx_router.queue import (
     BatchQueue,
     Busy,
@@ -32,6 +34,48 @@ def _texts(raw: object) -> list[str] | None:
     return None
 
 
+def _too_large() -> JSONResponse:
+    return _error("request too large", "invalid_request_error", "request_too_large", 413)
+
+
+async def _read_capped(request: Request) -> bytes | JSONResponse:
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > MAX_BODY_BYTES:
+                return _too_large()
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_BODY_BYTES:
+            return _too_large()
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _embed_groups(queue: BatchQueue, groups: list[list[str]]) -> list:
+    vectors: list = []
+    started: float | None = None
+    for index, group in enumerate(groups):
+        try:
+            if index == 0:
+                job = queue.try_submit(group, time.monotonic())
+                started = job.accepted_at
+            else:
+                assert started is not None
+                deadline = started + queue.ttl_seconds
+                job = await asyncio.to_thread(queue.submit_waiting, group, deadline)
+            vectors.extend(await asyncio.wrap_future(job.future))
+        except (Busy, RequestExpired, ShuttingDown, InputTooLong):
+            raise
+        except Exception as exc:
+            raise RuntimeError("embedding failed") from exc
+    return vectors
+
+
 def create_app(model_id: str, queue: BatchQueue) -> Starlette:
     async def models(_request: Request) -> JSONResponse:
         return JSONResponse(
@@ -41,9 +85,12 @@ def create_app(model_id: str, queue: BatchQueue) -> Starlette:
             }
         )
 
-    async def embeddings(request: Request) -> JSONResponse:
+    async def embeddings(request: Request) -> Response:
+        raw = await _read_capped(request)
+        if isinstance(raw, JSONResponse):
+            return raw
         try:
-            body = await request.json()
+            body = json.loads(raw)
         except Exception:
             return _error("invalid input", "invalid_request_error", "invalid_input", 400)
         if not isinstance(body, dict):
@@ -60,6 +107,8 @@ def create_app(model_id: str, queue: BatchQueue) -> Starlette:
         texts = _texts(body["input"])
         if texts is None:
             return _error("invalid input", "invalid_request_error", "invalid_input", 400)
+        if len(texts) > MAX_INPUT_ITEMS:
+            return _error("too many inputs", "invalid_request_error", "too_many_inputs", 400)
         try:
             groups = queue.split(texts)
         except EmptyInput:
@@ -71,56 +120,36 @@ def create_app(model_id: str, queue: BatchQueue) -> Starlette:
                 "context_length_exceeded",
                 400,
             )
-        vectors: list = []
-        started: float | None = None
-        for index, group in enumerate(groups):
-            try:
-                if index == 0:
-                    job = queue.try_submit(group, time.monotonic())
-                    started = job.accepted_at
-                else:
-                    assert started is not None
-                    deadline = started + queue.ttl_seconds
-                    job = await asyncio.to_thread(queue.submit_waiting, group, deadline)
-            except Busy:
-                return _error("server busy", "server_error", "busy", 429)
-            except RequestExpired:
-                return _error("request expired", "server_error", "timeout", 408)
-            except ShuttingDown:
-                return _error("shutting down", "server_error", "shutting_down", 503)
-            except InputTooLong:
-                return _error(
-                    "context length exceeded",
-                    "invalid_request_error",
-                    "context_length_exceeded",
-                    400,
-                )
-            try:
-                vectors.extend(await asyncio.wrap_future(job.future))
-            except RequestExpired:
-                return _error("request expired", "server_error", "timeout", 408)
-            except ShuttingDown:
-                return _error("shutting down", "server_error", "shutting_down", 503)
-            except InputTooLong:
-                return _error(
-                    "context length exceeded",
-                    "invalid_request_error",
-                    "context_length_exceeded",
-                    400,
-                )
-            except Exception as exc:
-                return _error(str(exc), "server_error", "internal_error", 500)
+        try:
+            vectors = await _embed_groups(queue, groups)
+        except Busy:
+            return _error("server busy", "server_error", "busy", 429)
+        except RequestExpired:
+            return _error("request expired", "server_error", "timeout", 408)
+        except ShuttingDown:
+            return _error("shutting down", "server_error", "shutting_down", 503)
+        except InputTooLong:
+            return _error(
+                "context length exceeded",
+                "invalid_request_error",
+                "context_length_exceeded",
+                400,
+            )
+        except Exception:
+            return _error("embedding failed", "server_error", "internal_error", 500)
         estimated = sum(estimate_tokens(text) for text in texts)
-        return JSONResponse(
-            {
-                "object": "list",
-                "model": model_id,
-                "data": [
-                    {"object": "embedding", "index": index, "embedding": vector}
-                    for index, vector in enumerate(vectors)
-                ],
-                "usage": {"prompt_tokens": estimated, "total_tokens": estimated},
-            }
+        payload = {
+            "object": "list",
+            "model": model_id,
+            "data": [
+                {"object": "embedding", "index": index, "embedding": vector}
+                for index, vector in enumerate(vectors)
+            ],
+            "usage": {"prompt_tokens": estimated, "total_tokens": estimated},
+        }
+        return Response(
+            await asyncio.to_thread(json.dumps, payload),
+            media_type="application/json",
         )
 
     return Starlette(

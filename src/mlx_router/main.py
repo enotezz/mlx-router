@@ -13,6 +13,7 @@ from mlx_router.budget import WeightsTooLarge, apply_memory_limits, assert_weigh
 from mlx_router.cache import resolve_snapshot
 from mlx_router.cli import Config, parse_args
 from mlx_router.engine import load_embedder
+from mlx_router.limits import LIMIT_CONCURRENCY
 from mlx_router.lock import InstanceAlreadyRunning, acquire_instance_lock
 from mlx_router.queue import BatchQueue
 from mlx_router.worker import run_worker
@@ -38,13 +39,17 @@ class Deps:
     serve_http: Callable
 
 
+def http_config(app: object, host: str, port: int) -> uvicorn.Config:
+    return uvicorn.Config(app, host=host, port=port, limit_concurrency=LIMIT_CONCURRENCY)
+
+
 def default_deps() -> Deps:
     import mlx.core as mx
     import mlx_embeddings
     from huggingface_hub import snapshot_download
 
     def serve_http(app: object, host: str, port: int) -> None:
-        EmbeddingServer(uvicorn.Config(app, host=host, port=port)).run()
+        EmbeddingServer(http_config(app, host, port)).run()
 
     return Deps(snapshot_download, mlx_embeddings, mx, serve_http)
 
