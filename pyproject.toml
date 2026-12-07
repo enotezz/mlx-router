@@ -13,6 +13,9 @@ dependencies = [
 [project.scripts]
 mlx-router = "mlx_router.main:main"
 
+[project.entry-points."mlx_router.embedding_schemes"]
+qwen3 = "mlx_router.schemes.qwen3:Qwen3Scheme"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8",

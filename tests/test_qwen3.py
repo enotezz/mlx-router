@@ -85,6 +85,132 @@ def test_right_pad_matches_the_unpadded_row():
     assert abs(_l2(long_alone) - 1) < 1e-4
 
 
+def _small_args() -> ModelArgs:
+    return ModelArgs(
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        intermediate_size=64,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        vocab_size=32,
+        max_position_embeddings=64,
+    )
+
+
+def test_prepare_tokenizer_forces_right_padding():
+    from mlx_router.schemes.qwen3 import prepare_tokenizer
+
+    class _Tokenizer:
+        padding_side = "left"
+        pad_token_id = 151643
+
+    tokenizer = prepare_tokenizer(_Tokenizer())
+    assert tokenizer.padding_side == "right"
+
+    class _MissingPad:
+        padding_side = "left"
+        pad_token_id = None
+
+    with pytest.raises(RuntimeError):
+        prepare_tokenizer(_MissingPad())
+
+
+def _save_snapshot(tmp_path, weights: dict):
+    import mlx.core as mx
+
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    mx.save_safetensors(str(snapshot / "model.safetensors"), weights)
+    return snapshot
+
+
+def _float_weights():
+    import mlx.core as mx
+    import mlx.utils as mx_utils
+
+    model = Qwen3Model(_small_args())
+    weights = dict(mx_utils.tree_flatten(model.parameters()))
+    weights["lm_head.weight"] = mx.zeros((32, 32))
+    return weights
+
+
+def test_load_drops_lm_head(tmp_path, monkeypatch):
+    import mlx.core as mx
+    import mlx.utils as mx_utils
+
+    from mlx_router.schemes.config import ModelConfig
+    from mlx_router.schemes.qwen3 import Qwen3Scheme
+
+    snapshot = _save_snapshot(tmp_path, _float_weights())
+
+    class _Tokenizer:
+        pad_token_id = 0
+        padding_side = "left"
+
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: _Tokenizer(),
+    )
+    config = ModelConfig(
+        model_type="qwen3",
+        args=_small_args(),
+        quant_bits=None,
+        quant_group_size=None,
+        use_sliding_window=False,
+    )
+    embedder = Qwen3Scheme().load(snapshot, config, max_length=64, mx_module=mx)
+    assert embedder.width == 32
+    assert embedder._tokenizer.padding_side == "right"
+    names = [name for name, _ in mx_utils.tree_flatten(embedder._model.parameters())]
+    assert names
+    assert not any(name.startswith("lm_head") for name in names)
+
+
+def test_load_quantizes_before_load_weights(tmp_path, monkeypatch):
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from mlx_router.schemes.config import ModelConfig
+    from mlx_router.schemes.qwen3 import Qwen3Scheme
+
+    snapshot = _save_snapshot(tmp_path, _float_weights())
+    order = []
+
+    def quantize(model, **kwargs):
+        order.append(("quantize", kwargs["bits"], kwargs["group_size"]))
+
+    real_load_weights = nn.Module.load_weights
+
+    def load_weights(self, file_or_weights, strict=True):
+        order.append("load_weights")
+        return real_load_weights(self, file_or_weights, strict=strict)
+
+    monkeypatch.setattr(nn, "quantize", quantize)
+    monkeypatch.setattr(nn.Module, "load_weights", load_weights)
+
+    class _Tokenizer:
+        pad_token_id = 0
+        padding_side = "left"
+
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: _Tokenizer(),
+    )
+    config = ModelConfig(
+        model_type="qwen3",
+        args=_small_args(),
+        quant_bits=4,
+        quant_group_size=64,
+        use_sliding_window=False,
+    )
+    Qwen3Scheme().load(snapshot, config, max_length=64, mx_module=mx)
+    assert order[0] == ("quantize", 4, 64)
+    assert order[1] == "load_weights"
+
+
 def test_close_drops_the_module_and_clears_cache(monkeypatch):
     calls = []
 

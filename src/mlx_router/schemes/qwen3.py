@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import gc
+from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_router.errors import InputTooLong
-from mlx_router.schemes.config import ModelArgs
+from mlx_router.schemes.config import ModelArgs, ModelConfig
 
 
 def _score_mask(attention_mask: mx.array) -> mx.array:
@@ -147,3 +148,50 @@ class Qwen3Embedder:
         self._tokenizer = None
         self._mx.clear_cache()
         gc.collect()
+
+
+def prepare_tokenizer(tokenizer: object) -> object:
+    """Set padding_side to 'right'. Raise RuntimeError if pad_token_id is None."""
+    if tokenizer.pad_token_id is None:
+        raise RuntimeError("pad_token_id is None")
+    tokenizer.padding_side = "right"
+    return tokenizer
+
+
+def drop_lm_head(weights: dict) -> dict:
+    """Return a new dict without keys that start with 'lm_head'."""
+    return {key: value for key, value in weights.items() if not key.startswith("lm_head")}
+
+
+class Qwen3Scheme:
+    model_type = "qwen3"
+
+    def load(
+        self,
+        snapshot: Path,
+        config: ModelConfig,
+        *,
+        max_length: int,
+        mx_module: object,
+    ) -> Qwen3Embedder:
+        model = Qwen3Model(config.args)
+        if config.quant_bits is not None:
+            nn.quantize(
+                model,
+                bits=config.quant_bits,
+                group_size=config.quant_group_size,
+            )
+        weights: dict = {}
+        for path in sorted(Path(snapshot).glob("*.safetensors")):
+            weights.update(mx_module.load(path))
+        model.load_weights(list(drop_lm_head(weights).items()))
+        from transformers import AutoTokenizer
+
+        tokenizer = prepare_tokenizer(AutoTokenizer.from_pretrained(str(snapshot)))
+        return Qwen3Embedder(
+            model,
+            tokenizer,
+            mx_module,
+            width=config.args.hidden_size,
+            max_length=max_length,
+        )
