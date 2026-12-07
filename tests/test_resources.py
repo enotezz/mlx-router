@@ -358,10 +358,50 @@ def test_serve_without_project_starts_no_observer(tmp_path, monkeypatch):
     monkeypatch.setattr(main_mod, "start_sidecar", sidecar)
     monkeypatch.setattr(MetalSampler, "start", metal)
     monkeypatch.setattr(MetalSampler, "start", metal)
+    seen: dict = {}
+    real_create = main_mod.create_app
+
+    def capture_app(model_id, queue, *args, **kwargs):
+        seen["analytics"] = kwargs["analytics"]
+        return real_create(model_id, queue, *args, **kwargs)
+
+    monkeypatch.setattr(main_mod, "create_app", capture_app)
     monkeypatch.setattr(main_mod, "load_embedder", lambda *_a, **_k: _Embedder([]))
     deps = Deps(_snapshot_download(), _mx(), lambda _app, _host, _port: None)
     assert serve(_config(tmp_path, None), deps) == 0
     assert started == []
+    assert seen["analytics"] is None
+
+
+def test_serve_passes_the_normalized_project_to_the_app(tmp_path, monkeypatch):
+    _home(monkeypatch, tmp_path)
+    monkeypatch.setenv("MLX_ROUTER_ANALYTICS_ROOT", str(tmp_path / "root"))
+    project = tmp_path / "realy-mono"
+    project.mkdir()
+    seen: dict = {}
+    real_create = main_mod.create_app
+
+    def capture_app(model_id, queue, *args, **kwargs):
+        seen["analytics"] = kwargs["analytics"]
+        return real_create(model_id, queue, *args, **kwargs)
+
+    monkeypatch.setattr(main_mod, "create_app", capture_app)
+    monkeypatch.setattr("mlx_router.resources.subprocess.Popen", lambda _argv, **_kwargs: object())
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_a, **_k: _Embedder([]))
+    deps = Deps(_snapshot_download(), _mx(metal=object()), lambda _app, _host, _port: None)
+    config = Config(
+        model=MODEL,
+        max_memory_gb=4,
+        ttl_seconds=30.0,
+        port=8081,
+        cache_dir=tmp_path / "cache",
+        project=project / ".." / "realy-mono",
+    )
+    assert serve(config, deps) == 0
+    assert seen["analytics"] == (str(project), MODEL)
+    directory = package_dir(str(project), MODEL, tmp_path / "root")
+    header = json.loads((directory / "resources.jsonl").read_text().splitlines()[0])
+    assert header["project"] == str(project)
 
 
 def test_serve_without_metal_probes_starts_only_the_sidecar(tmp_path, monkeypatch):

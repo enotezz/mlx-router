@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import sys
 import threading
 import time
@@ -83,8 +84,16 @@ def _metal_sampler(mx_module: object, path: Path, model: str) -> MetalSampler | 
     return MetalSampler.start(path, model, lambda: tuple(probe() for probe in probes))
 
 
+def _project_key(config: Config) -> str | None:
+    # Same normalization as package_dir; no symlink resolution.
+    if config.project is None:
+        return None
+    return posixpath.normpath(str(config.project))
+
+
 def _start_observers(config: Config, mx_module: object) -> MetalSampler | None:
-    project = str(config.project)
+    project = _project_key(config)
+    assert project is not None
     try:
         start_sidecar(project, config.model, os.getpid())
         return _metal_sampler(
@@ -149,6 +158,9 @@ def serve(config: Config, deps: Deps) -> int:
                 max_request_inputs=config.max_request_inputs,
                 max_request_tokens=config.max_request_tokens,
                 adapt=adapter_for(config.driver, config.query_task),
+                analytics=(
+                    (_project_key(config), config.model) if config.project is not None else None
+                ),
             )
             app.state.mlx_stop = stop
             app.state.mlx_force = force
