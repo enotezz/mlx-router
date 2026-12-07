@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from mlx_router.analytics import append_jsonl, classify_input, embed_stderr, package_dir, utc_now
 from mlx_router.errors import openai_error
 from mlx_router.limits import MAX_BODY_BYTES
 from mlx_router.prepare import (
@@ -24,8 +26,10 @@ from mlx_router.queue import (
     Busy,
     EmptyInput,
     InputTooLong,
+    Job,
     RequestExpired,
     ShuttingDown,
+    request_timing,
 )
 
 
@@ -61,13 +65,19 @@ async def _read_capped(request: Request) -> bytes | JSONResponse:
     return b"".join(chunks)
 
 
-async def _embed_rows(queue: BatchQueue, items: list[PreparedInput]) -> list:
+async def _embed_rows(
+    queue: BatchQueue,
+    items: list[PreparedInput],
+    jobs: list[Job] | None = None,
+) -> list:
     if not items:
         return []
     abort = threading.Event()
     try:
-        jobs = await asyncio.to_thread(queue.submit, items, time.monotonic(), abort)
-        return [await asyncio.wrap_future(job.future) for job in jobs]
+        submitted = await asyncio.to_thread(queue.submit, items, time.monotonic(), abort)
+        if jobs is not None:
+            jobs.extend(submitted)
+        return [await asyncio.wrap_future(job.future) for job in submitted]
     except asyncio.CancelledError:
         queue.note_abort(abort)
         raise
@@ -94,6 +104,7 @@ def create_app(
     max_request_inputs: int,
     max_request_tokens: int,
     adapt: Callable[[str], str] | None = None,
+    analytics: tuple[str, str] | None = None,
 ) -> Starlette:
     tokenize_lock = threading.Lock()
 
@@ -116,16 +127,79 @@ def create_app(
             }
         )
 
+    def _classify(raw: object) -> tuple[str, list[str]]:
+        texts = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
+        kinds: set[str] = set()
+        files: list[str] = []
+        for text in texts:
+            if not isinstance(text, str):
+                return "other", []
+            kind, file = classify_input(text)
+            kinds.add(kind)
+            if file is not None and file not in files:
+                files.append(file)
+        if len(kinds) != 1:
+            return "other", files
+        return kinds.pop(), files
+
     async def embeddings(request: Request) -> Response:
+        received = time.time()
+        kind = "other"
+        files: list[str] = []
+        inputs: int | None = None
+        tokens: int | None = None
+        jobs: list[Job] = []
+
+        def respond(response: Response, code: str | None) -> Response:
+            if analytics is None:
+                return response
+            queue_wait_ms, forward_ms = request_timing(jobs)
+            print(
+                embed_stderr(kind, inputs, tokens, queue_wait_ms, forward_ms, response.status_code),
+                file=sys.stderr,
+            )
+            assert analytics is not None
+            project, model = analytics
+            record = {
+                "ts": utc_now(),
+                "model": model,
+                "project": project,
+                "kind": kind,
+                "files": files,
+                "inputs": inputs,
+                "tokens": tokens,
+                "queue_wait_ms": queue_wait_ms,
+                "forward_ms": forward_ms,
+                "total_ms": round((time.time() - received) * 1000),
+                "status": response.status_code,
+                "error": code,
+            }
+            try:
+                append_jsonl(package_dir(project, model) / "embeddings.jsonl", record)
+            except OSError as exc:
+                print(f"analytics append failed: {exc}", file=sys.stderr)
+            return response
+
+        def fail(
+            message: str,
+            type_: str,
+            code: str,
+            status: int,
+            param: str | None = None,
+        ) -> Response:
+            return respond(_error(message, type_, code, status, param), code)
+
         raw = await _read_capped(request)
         if isinstance(raw, JSONResponse):
-            return raw
+            return respond(raw, "request_too_large")
         try:
             body = json.loads(raw)
         except Exception:
-            return _error("invalid input", "invalid_request_error", "invalid_input", 400)
+            return fail("invalid input", "invalid_request_error", "invalid_input", 400)
         if not isinstance(body, dict):
-            return _error("invalid input", "invalid_request_error", "invalid_input", 400)
+            return fail("invalid input", "invalid_request_error", "invalid_input", 400)
+        # The class comes from the input before the driver rewrites it.
+        kind, files = _classify(body.get("input"))
         if adapt is not None and "input" in body:
             adapted = _adapt_strings(body["input"], adapt)
             if adapted is not None:
@@ -143,27 +217,28 @@ def create_app(
                 tokenize=tokenize,
             )
         except Exception:
-            return _error("embedding failed", "server_error", "internal_error", 500)
+            return fail("embedding failed", "server_error", "internal_error", 500)
         if isinstance(prepared, RequestError):
-            return _error(
-                prepared.message,
-                prepared.type,
+            return respond(
+                _error(
+                    prepared.message, prepared.type, prepared.code, prepared.status, prepared.param
+                ),
                 prepared.code,
-                prepared.status,
-                prepared.param,
             )
+        inputs = len(prepared.items)
+        tokens = prepared.usage_tokens
         try:
-            vectors = await _embed_rows(queue, list(prepared.items))
+            vectors = await _embed_rows(queue, list(prepared.items), jobs)
         except EmptyInput:
-            return _error("empty input", "invalid_request_error", "empty_input", 400, "input")
+            return fail("empty input", "invalid_request_error", "empty_input", 400, "input")
         except Busy:
-            return _error("server busy", "rate_limit_error", "rate_limit_exceeded", 429)
+            return fail("server busy", "rate_limit_error", "rate_limit_exceeded", 429)
         except RequestExpired:
-            return _error("request expired", "server_error", "timeout", 408)
+            return fail("request expired", "server_error", "timeout", 408)
         except ShuttingDown:
-            return _error("shutting down", "server_error", "shutting_down", 503)
+            return fail("shutting down", "server_error", "shutting_down", 503)
         except InputTooLong:
-            return _error(
+            return fail(
                 "context length exceeded",
                 "invalid_request_error",
                 "context_length_exceeded",
@@ -171,7 +246,7 @@ def create_app(
                 "input",
             )
         except Exception:
-            return _error("embedding failed", "server_error", "internal_error", 500)
+            return fail("embedding failed", "server_error", "internal_error", 500)
         encoded = encode_embeddings(
             vectors,
             dimensions=prepared.dimensions,
@@ -188,9 +263,12 @@ def create_app(
             ],
             "usage": {"prompt_tokens": usage, "total_tokens": usage},
         }
-        return Response(
-            await asyncio.to_thread(json.dumps, payload),
-            media_type="application/json",
+        return respond(
+            Response(
+                await asyncio.to_thread(json.dumps, payload),
+                media_type="application/json",
+            ),
+            None,
         )
 
     return Starlette(

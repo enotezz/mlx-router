@@ -34,6 +34,27 @@ def test_defaults_and_required_model(tmp_path, monkeypatch):
     assert cfg.ttl_seconds == 30
     assert cfg.max_memory_gb == 4
     assert cfg.cache_dir == tmp_path / ".cache" / "huggingface"
+    assert cfg.project is None
+
+
+def test_project_must_be_an_absolute_existing_directory(tmp_path, capsys):
+    root = tmp_path / "realy-mono"
+    root.mkdir()
+    parsed = parse_args(["--mode", "embeddings", "--model", "org/model", "--project", str(root)])
+    assert parsed.project == root
+
+    missing = tmp_path / "missing"
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--mode", "embeddings", "--model", "org/model", "--project", str(missing)])
+    assert exc.value.code == 2
+
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--mode", "embeddings", "--model", "org/model", "--project", "realy-mono"])
+    assert exc.value.code == 2
+    assert parsed.project is not None
+
+    plain = parse_args(["--mode", "embeddings", "--model", "org/model"])
+    assert plain.project is None
 
 
 def test_chat_mode_and_missing_model_exit_2():
