@@ -356,7 +356,15 @@ def test_item_cap_splits_three_texts_into_two_and_one():
 
 
 def test_tokenizer_long_text_is_400_and_not_embedded():
-    queue = BatchQueue(ttl_seconds=30)
+    queue = BatchQueue(ttl_seconds=30, max_input_tokens=2048)
+    submitted: list[object] = []
+    original = queue.try_submit
+
+    def spy(*args, **kwargs):
+        submitted.append(args)
+        return original(*args, **kwargs)
+
+    queue.try_submit = spy  # type: ignore[method-assign]
 
     class _Count:
         def __init__(self) -> None:
@@ -369,7 +377,7 @@ def test_tokenizer_long_text_is_400_and_not_embedded():
             self.calls.append([list(row) for row in ids])
             return [[0.25, 0.5] for _row in ids]
 
-        max_length = 2048
+        max_length = 8192
         width = 2
         vocab_size = 100
 
@@ -386,9 +394,12 @@ def test_tokenizer_long_text_is_400_and_not_embedded():
         stop.set()
         thread.join(timeout=2)
     assert response.status_code == 400
-    assert response.json()["error"]["code"] == "context_length_exceeded"
-    assert response.json()["error"]["type"] == "invalid_request_error"
+    error = response.json()["error"]
+    assert error["code"] == "context_length_exceeded"
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == "input"
     assert embedder.calls == []
+    assert submitted == []
 
 
 def test_empty_and_too_long_are_400():

@@ -32,7 +32,7 @@ The process binds to `127.0.0.1`. `--cache-dir` defaults to `~/.cache/huggingfac
 
 `GET /v1/models` returns the loaded model. Each model has `created` (unix second when the snapshot finished loading) and `owned_by` (`mlx-router`).
 
-`POST /v1/embeddings` takes a JSON body. `model` must be the snapshot this process loaded. `input` is one of four forms: a string, an array of strings, an array of token ids, or an array of arrays of token ids. `dimensions` shortens the vector and L2-normalizes the prefix. `encoding_format` is `float` or `base64`; omitted is `float`. `user` is ignored.
+`POST /v1/embeddings` takes a JSON body. `model` must be the snapshot this process loaded. `input` is one of four forms: a string, an array of strings, an array of token ids, or an array of arrays of token ids. `dimensions` shortens the vector and L2-normalizes the prefix. `dimensions` equal to width is the embedder's list with no second L2. `encoding_format` is `float` or `base64`; omitted is `float`. `user` is ignored.
 
 `usage.prompt_tokens` and `usage.total_tokens` count tokens actually embedded, including the end token on strings. Caller-supplied id rows are not tokenized and do not grow an end token.
 
