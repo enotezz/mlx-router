@@ -94,6 +94,54 @@ def test_oversized_snapshot_returns_3_without_mlx_load(tmp_path, monkeypatch, ca
     assert capsys.readouterr().err.strip() == "weights exceed memory budget"
 
 
+def test_serve_uses_configured_token_caps(tmp_path, monkeypatch):
+    _home(monkeypatch, tmp_path)
+    captured: dict = {}
+
+    def download(*, repo_id: str, cache_dir: str) -> str:
+        snapshot = Path(cache_dir) / repo_id
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x")
+        return str(snapshot)
+
+    def serve_http(app, _host, _port):
+        captured["queue"] = app.state.mlx_queue
+
+    class _Mlx:
+        def load(self, *_args, **_kwargs):
+            return object(), object()
+
+        def generate(self, *_args, **_kwargs):
+            raise AssertionError("generate")
+
+    class _Mx:
+        def set_memory_limit(self, _nbytes: int) -> None:
+            return None
+
+        def set_cache_limit(self, _nbytes: int) -> None:
+            return None
+
+        def clear_cache(self) -> None:
+            return None
+
+    deps = Deps(download, _Mlx(), _Mx(), serve_http)
+    config = Config(
+        model="org/model",
+        max_memory_gb=4,
+        ttl_seconds=30.0,
+        port=8081,
+        cache_dir=tmp_path / "cache",
+        max_input_tokens=100,
+        max_queue_tokens=400,
+    )
+    assert serve(config, deps) == 0
+    queue = captured["queue"]
+    assert queue.max_tokens == 400
+    assert queue.max_input_tokens == 100
+    assert queue.batch_max_tokens == 100
+    assert queue.batch_max_items == 16
+
+
 def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
     _home(monkeypatch, tmp_path)
     started = threading.Event()

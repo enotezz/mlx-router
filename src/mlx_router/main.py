@@ -85,7 +85,12 @@ def serve(config: Config, deps: Deps) -> int:
         stop = threading.Event()
         force = threading.Event()
         try:
-            queue = BatchQueue(ttl_seconds=config.ttl_seconds)
+            queue = BatchQueue(
+                ttl_seconds=config.ttl_seconds,
+                max_tokens=config.max_queue_tokens,
+                max_input_tokens=config.max_input_tokens,
+                batch_max_tokens=config.max_input_tokens,
+            )
             app = create_app(config.model, queue)
             app.state.mlx_stop = stop
             app.state.mlx_force = force
