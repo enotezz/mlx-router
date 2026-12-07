@@ -187,6 +187,85 @@ def test_submit_waiting_shutdown_wakes_the_waiter():
     assert queue.pop_batch(time.monotonic()) == []
 
 
+def test_note_abort_removes_a_waiter_before_it_enqueues():
+    queue = BatchQueue(ttl_seconds=30, max_requests=1)
+    held = queue.try_submit(["held"], now=time.monotonic())
+    abort = threading.Event()
+    result: dict = {}
+
+    def waiter() -> None:
+        try:
+            queue.submit_waiting(["cd"], deadline=time.monotonic() + 5, abort=abort)
+        except Exception as exc:
+            result["error"] = exc
+
+    entered = threading.Event()
+    real_wait = queue._space.wait
+
+    def wait(timeout=None):
+        entered.set()
+        return real_wait(timeout)
+
+    queue._space.wait = wait
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    assert entered.wait(timeout=2)
+    queue.note_abort(abort)
+    thread.join(timeout=2)
+    assert isinstance(result["error"], RequestExpired)
+    assert queue.pop_batch(time.monotonic()) == [held]
+
+
+def test_note_abort_completes_a_job_already_in_the_queue():
+    queue = BatchQueue(ttl_seconds=30, max_tokens=4)
+    abort = threading.Event()
+    queued = queue.submit_waiting(["ab"], deadline=time.monotonic() + 5, abort=abort)
+    other = queue.try_submit(["cd"], now=time.monotonic())
+    queue.note_abort(abort)
+    assert isinstance(queued.future.exception(timeout=0), RequestExpired)
+    assert queue.pop_batch(time.monotonic()) == [other]
+    assert queue._waiting_tokens == 0
+
+
+def test_embed_groups_calls_note_abort_when_the_wait_is_cancelled():
+    import asyncio
+
+    from mlx_router.app import _embed_groups
+
+    queue = BatchQueue(ttl_seconds=30, max_requests=1, batch_max_tokens=1)
+    entered = threading.Event()
+    real_wait = queue._space.wait
+
+    def wait(timeout=None):
+        entered.set()
+        return real_wait(timeout)
+
+    queue._space.wait = wait
+
+    async def run() -> None:
+        task = asyncio.create_task(_embed_groups(queue, [["ab"], ["cd"]]))
+        while not queue._waiting:
+            await asyncio.sleep(0.01)
+        queue._waiting[0][0].future.set_result([[0.25]])
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert [job.texts for job in queue.pop_batch(time.monotonic())] == [("ab",)]
+
+
+def test_submit_waiting_rejects_an_abort_that_is_already_set():
+    queue = BatchQueue(ttl_seconds=30)
+    abort = threading.Event()
+    abort.set()
+    with pytest.raises(RequestExpired):
+        queue.submit_waiting(["ab"], deadline=time.monotonic() + 5, abort=abort)
+    assert queue.pop_batch(time.monotonic()) == []
+
+
 def test_submit_waiting_rejects_empty_and_too_long_without_waiting():
     queue = BatchQueue(ttl_seconds=30, max_requests=1, max_input_tokens=2, batch_max_tokens=4)
     queue.try_submit(["held"], now=time.monotonic())

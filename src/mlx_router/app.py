@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 
 from starlette.applications import Starlette
@@ -60,6 +61,7 @@ async def _embed_groups(queue: BatchQueue, groups: list[list[str]]) -> list:
     vectors: list = []
     started: float | None = None
     for index, group in enumerate(groups):
+        abort: threading.Event | None = None
         try:
             if index == 0:
                 job = queue.try_submit(group, time.monotonic())
@@ -67,8 +69,15 @@ async def _embed_groups(queue: BatchQueue, groups: list[list[str]]) -> list:
             else:
                 assert started is not None
                 deadline = started + queue.ttl_seconds
-                job = await asyncio.to_thread(queue.submit_waiting, group, deadline)
+                abort = threading.Event()
+                job = await asyncio.to_thread(
+                    queue.submit_waiting, group, deadline, abort
+                )
             vectors.extend(await asyncio.wrap_future(job.future))
+        except asyncio.CancelledError:
+            if abort is not None:
+                queue.note_abort(abort)
+            raise
         except (Busy, RequestExpired, ShuttingDown, InputTooLong):
             raise
         except Exception as exc:

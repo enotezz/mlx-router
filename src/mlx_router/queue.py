@@ -29,6 +29,7 @@ class Job:
     texts: tuple[str, ...]
     accepted_at: float
     future: Future
+    abort: threading.Event | None = None
 
 
 class BatchQueue:
@@ -103,7 +104,12 @@ class BatchQueue:
             self._work.set()
         return job
 
-    def submit_waiting(self, texts: list[str], deadline: float) -> Job:
+    def submit_waiting(
+        self,
+        texts: list[str],
+        deadline: float,
+        abort: threading.Event | None = None,
+    ) -> Job:
         checked, job_tokens = self._checked(texts)
         with self._space:
             while True:
@@ -116,19 +122,41 @@ class BatchQueue:
                     len(self._waiting) < self.max_requests
                     and self._waiting_tokens + job_tokens <= self.max_tokens
                 ):
+                    if abort is not None and abort.is_set():
+                        raise RequestExpired()
                     job = Job(
                         texts=checked,
                         accepted_at=time.monotonic(),
                         future=Future(),
+                        abort=abort,
                     )
                     self._waiting.append((job, job_tokens))
                     self._waiting_tokens += job_tokens
                     self._work.set()
                     return job
+                if abort is not None and abort.is_set():
+                    raise RequestExpired()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise RequestExpired()
                 self._space.wait(timeout=remaining)
+
+    def note_abort(self, abort: threading.Event) -> None:
+        removed: Job | None = None
+        with self._lock:
+            abort.set()
+            kept: deque[tuple[Job, int]] = deque()
+            while self._waiting:
+                job, tokens = self._waiting.popleft()
+                if removed is None and job.abort is abort:
+                    self._waiting_tokens -= tokens
+                    removed = job
+                else:
+                    kept.append((job, tokens))
+            self._waiting = kept
+            self._space.notify_all()
+        if removed is not None:
+            self._complete(removed, RequestExpired())
 
     def _complete(self, job: Job, exc: BaseException) -> None:
         if job.future.done():
