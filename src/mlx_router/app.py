@@ -32,29 +32,6 @@ def _texts(raw: object) -> list[str] | None:
     return None
 
 
-def _groups(queue: BatchQueue, texts: list[str]) -> list[list[str]]:
-    if not texts or any(text == "" for text in texts):
-        raise EmptyInput()
-    groups: list[list[str]] = []
-    current: list[str] = []
-    current_tokens = 0
-    for text in texts:
-        tokens = estimate_tokens(text)
-        if tokens > queue.max_input_tokens or tokens > queue.batch_max_tokens:
-            raise InputTooLong()
-        if current and (
-            len(current) >= queue.batch_max_items
-            or current_tokens + tokens > queue.batch_max_tokens
-        ):
-            groups.append(current)
-            current = []
-            current_tokens = 0
-        current.append(text)
-        current_tokens += tokens
-    groups.append(current)
-    return groups
-
-
 def create_app(model_id: str, queue: BatchQueue) -> Starlette:
     async def models(_request: Request) -> JSONResponse:
         return JSONResponse(
@@ -84,7 +61,7 @@ def create_app(model_id: str, queue: BatchQueue) -> Starlette:
         if texts is None:
             return _error("invalid input", "invalid_request_error", "invalid_input", 400)
         try:
-            groups = _groups(queue, texts)
+            groups = queue.split(texts)
         except EmptyInput:
             return _error("empty input", "invalid_request_error", "empty_input", 400)
         except InputTooLong:

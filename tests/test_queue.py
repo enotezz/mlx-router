@@ -211,3 +211,36 @@ def test_queue_exceptions_are_defined_on_errors():
     assert EmptyInput is errors.EmptyInput
     assert RequestExpired is errors.RequestExpired
     assert ShuttingDown is errors.ShuttingDown
+
+
+def test_split_follows_token_and_item_caps():
+    tokens = BatchQueue(ttl_seconds=30, batch_max_tokens=4, batch_max_items=16)
+    assert tokens.split(["ab", "cd", "ef", "gh", "ij"]) == [
+        ["ab", "cd", "ef", "gh"],
+        ["ij"],
+    ]
+    items = BatchQueue(ttl_seconds=30, batch_max_tokens=100, batch_max_items=2)
+    assert items.split(["a", "b", "c"]) == [["a", "b"], ["c"]]
+
+
+def test_try_submit_rejects_more_texts_than_batch_max_items():
+    queue = BatchQueue(ttl_seconds=30, batch_max_items=2, batch_max_tokens=100)
+    with pytest.raises(InputTooLong):
+        queue.try_submit(["a", "b", "c"], now=0)
+    assert queue.pop_batch(now=0) == []
+
+
+def test_pop_batch_counts_texts_not_jobs():
+    queue = BatchQueue(ttl_seconds=30, batch_max_items=10, batch_max_tokens=100)
+    first = queue.try_submit(["a"] * 8, now=0)
+    second = queue.try_submit(["b"] * 8, now=0)
+    assert queue.pop_batch(now=0) == [first]
+    assert queue.pop_batch(now=0) == [second]
+
+
+def test_pop_batch_expires_a_stale_job_behind_a_fresh_head():
+    queue = BatchQueue(ttl_seconds=5)
+    fresh = queue.try_submit(["fresh"], now=10)
+    stale = queue.try_submit(["stale"], now=0)
+    assert queue.pop_batch(now=5) == [fresh]
+    assert isinstance(stale.future.exception(timeout=0), RequestExpired)

@@ -53,16 +53,41 @@ class BatchQueue:
         self._waiting_tokens = 0
         self._closed = False
 
-    def try_submit(self, texts: list[str], now: float) -> Job:
+    def _token_counts(self, texts: list[str]) -> list[int]:
         if not texts or any(text == "" for text in texts):
             raise EmptyInput()
         token_counts = [estimate_tokens(text) for text in texts]
         if any(count > self.max_input_tokens for count in token_counts):
             raise InputTooLong()
+        return token_counts
+
+    def _checked(self, texts: list[str]) -> tuple[tuple[str, ...], int]:
+        token_counts = self._token_counts(texts)
         job_tokens = sum(token_counts)
-        if job_tokens > self.batch_max_tokens:
+        if len(texts) > self.batch_max_items or job_tokens > self.batch_max_tokens:
             raise InputTooLong()
-        job = Job(texts=tuple(texts), accepted_at=now, future=Future())
+        return tuple(texts), job_tokens
+
+    def split(self, texts: list[str]) -> list[list[str]]:
+        token_counts = self._token_counts(texts)
+        groups: list[list[str]] = []
+        current: list[str] = []
+        current_tokens = 0
+        for text, tokens in zip(texts, token_counts, strict=True):
+            if current and (
+                len(current) >= self.batch_max_items
+                or current_tokens + tokens > self.batch_max_tokens
+            ):
+                groups.append(current)
+                current = []
+                current_tokens = 0
+            current.append(text)
+            current_tokens += tokens
+        groups.append(current)
+        return groups
+
+    def try_submit(self, texts: list[str], now: float) -> Job:
+        checked, job_tokens = self._checked(texts)
         with self._lock:
             if self._closed:
                 raise ShuttingDown()
@@ -71,19 +96,13 @@ class BatchQueue:
                 or self._waiting_tokens + job_tokens > self.max_tokens
             ):
                 raise Busy()
+            job = Job(texts=checked, accepted_at=now, future=Future())
             self._waiting.append((job, job_tokens))
             self._waiting_tokens += job_tokens
         return job
 
     def submit_waiting(self, texts: list[str], deadline: float) -> Job:
-        if not texts or any(text == "" for text in texts):
-            raise EmptyInput()
-        token_counts = [estimate_tokens(text) for text in texts]
-        if any(count > self.max_input_tokens for count in token_counts):
-            raise InputTooLong()
-        job_tokens = sum(token_counts)
-        if job_tokens > self.batch_max_tokens:
-            raise InputTooLong()
+        checked, job_tokens = self._checked(texts)
         with self._space:
             while True:
                 if self._closed:
@@ -96,7 +115,7 @@ class BatchQueue:
                     and self._waiting_tokens + job_tokens <= self.max_tokens
                 ):
                     job = Job(
-                        texts=tuple(texts),
+                        texts=checked,
                         accepted_at=time.monotonic(),
                         future=Future(),
                     )
@@ -108,19 +127,29 @@ class BatchQueue:
                     raise RequestExpired()
                 self._space.wait(timeout=remaining)
 
+    def _expire(self, job: Job) -> None:
+        job.future.set_exception(RequestExpired())
+
     def pop_batch(self, now: float) -> list[Job]:
         expired: list[Job] = []
         batch: list[Job] = []
         with self._lock:
-            while self._waiting and now - self._waiting[0][0].accepted_at >= self.ttl_seconds:
+            kept: deque[tuple[Job, int]] = deque()
+            while self._waiting:
                 job, tokens = self._waiting.popleft()
-                self._waiting_tokens -= tokens
-                expired.append(job)
+                if now - job.accepted_at >= self.ttl_seconds:
+                    self._waiting_tokens -= tokens
+                    expired.append(job)
+                else:
+                    kept.append((job, tokens))
+            self._waiting = kept
             batch_tokens = 0
+            batch_items = 0
             while self._waiting:
                 job, tokens = self._waiting[0]
+                text_count = len(job.texts)
                 if (
-                    len(batch) + 1 > self.batch_max_items
+                    batch_items + text_count > self.batch_max_items
                     or batch_tokens + tokens > self.batch_max_tokens
                 ):
                     break
@@ -128,10 +157,11 @@ class BatchQueue:
                 self._waiting_tokens -= tokens
                 batch.append(job)
                 batch_tokens += tokens
+                batch_items += text_count
             if expired or batch:
                 self._space.notify_all()
         for job in expired:
-            job.future.set_exception(RequestExpired())
+            self._expire(job)
         return batch
 
     def close(self) -> None:
