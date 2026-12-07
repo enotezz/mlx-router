@@ -1,10 +1,40 @@
 .worktrees/
+docs/superpowers/
+
+# virtualenv
 .venv/
+venv/
+env/
+
+# bytecode
 __pycache__/
 *.py[cod]
+*$py.class
+
+# packaging
+build/
+dist/
+wheels/
+.eggs/
+*.egg
 *.egg-info/
+.installed.cfg
+
+# test, coverage, lint
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.hypothesis/
+.tox/
+.nox/
 .coverage
 .coverage.*
+coverage.xml
 htmlcov/
+*.cover
+
+# local
+.env
+.env.*
+!.env.example
+.DS_Store
