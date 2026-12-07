@@ -1,10 +1,18 @@
 import json
 import threading
+import time
 from concurrent.futures import Future
 
 from starlette.testclient import TestClient
 
-from mlx_router.analytics import append_jsonl, classify_input, embed_stderr, package_dir
+from mlx_router.analytics import (
+    MetalSampler,
+    append_jsonl,
+    classify_input,
+    embed_stderr,
+    metal_record,
+    package_dir,
+)
 from mlx_router.app import create_app
 from mlx_router.queue import BatchQueue, Job, request_timing
 from mlx_router.worker import run_worker
@@ -50,6 +58,31 @@ def test_embed_stderr_uses_dash_for_missing_numbers():
         embed_stderr("other", None, None, None, None, 400)
         == "embed kind=other inputs=- tokens=- queue_wait_ms=- forward_ms=- status=400"
     )
+
+
+def test_metal_record_fields():
+    row = metal_record("org/model", 10, 4, 12)
+    assert row["model"] == "org/model"
+    assert row["active_bytes"] == 10
+    assert row["cache_bytes"] == 4
+    assert row["peak_bytes"] == 12
+    assert row["ts"].endswith("Z")
+
+
+def test_metal_sampler_stops(tmp_path):
+    calls = {"n": 0}
+
+    def sample():
+        calls["n"] += 1
+        return (1, 2, 3)
+
+    sampler = MetalSampler.start(tmp_path / "metal.jsonl", "org/model", sample, interval=0.01)
+    sampler.stop()
+    stopped_at = calls["n"]
+    assert stopped_at >= 1
+    time.sleep(0.05)
+    assert calls["n"] == stopped_at
+    assert (tmp_path / "metal.jsonl").read_text().count("\n") == stopped_at
 
 
 MODEL = "mlx-community/Qwen3-Embedding-4B-4bit-DWQ"

@@ -2,6 +2,9 @@ import hashlib
 import json
 import os
 import posixpath
+import sys
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -41,6 +44,53 @@ def append_jsonl(path: Path, record: dict) -> None:
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def metal_record(model: str, active: int, cache: int, peak: int) -> dict:
+    return {
+        "ts": utc_now(),
+        "model": model,
+        "active_bytes": active,
+        "cache_bytes": cache,
+        "peak_bytes": peak,
+    }
+
+
+class MetalSampler:
+    def __init__(
+        self, path: Path, model: str, sample: Callable[[], tuple[int, int, int]], interval: float
+    ):
+        self._path = path
+        self._model = model
+        self._sample = sample
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="metal-sampler", daemon=True)
+
+    @classmethod
+    def start(
+        cls,
+        path: Path,
+        model: str,
+        sample: Callable[[], tuple[int, int, int]],
+        interval: float = 1.0,
+    ) -> "MetalSampler":
+        sampler = cls(path, model, sample, interval)
+        sampler._thread.start()
+        return sampler
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                active, cache, peak = self._sample()
+                append_jsonl(self._path, metal_record(self._model, active, cache, peak))
+            except OSError as error:
+                print(f"analytics append failed: {error}", file=sys.stderr)
+            self._stop.wait(self._interval)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join()
 
 
 def embed_stderr(
