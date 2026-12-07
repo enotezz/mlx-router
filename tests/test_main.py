@@ -11,6 +11,7 @@ from starlette.testclient import TestClient
 from mlx_router.cli import Config
 from mlx_router.lock import acquire_instance_lock
 from mlx_router.main import Deps, EmbeddingServer, http_config, serve
+from mlx_router.prepare import PreparedInput
 from mlx_router.queue import ShuttingDown
 
 
@@ -130,6 +131,7 @@ def test_serve_uses_configured_token_caps(tmp_path, monkeypatch):
 
         width = 2
         max_length = 100
+        vocab_size = 100
 
     import mlx_router.main as main_mod
 
@@ -187,6 +189,7 @@ def test_batch_budget_grows_with_the_input_cap(tmp_path, monkeypatch):
 
         width = 2
         max_length = 100
+        vocab_size = 100
 
     import mlx_router.main as main_mod
 
@@ -236,7 +239,7 @@ def test_idle_server_accepts_texts_that_sum_past_a_small_queue_cap(tmp_path, mon
 
     class _Embedder:
         def tokenize(self, texts: list[str]) -> list[list[int]]:
-            return [[1] for _text in texts]
+            return [[1] * 300 for _text in texts]
 
         def embed(self, ids: list[list[int]]) -> list[list[float]]:
             return [[0.25, 0.5] for _row in ids]
@@ -246,6 +249,7 @@ def test_idle_server_accepts_texts_that_sum_past_a_small_queue_cap(tmp_path, mon
 
         width = 2
         max_length = 512
+        vocab_size = 100
 
     import mlx_router.main as main_mod
 
@@ -266,6 +270,54 @@ def test_idle_server_accepts_texts_that_sum_past_a_small_queue_cap(tmp_path, mon
     body = response.json()
     assert [item["index"] for item in body["data"]] == [0, 1]
     assert body["usage"]["prompt_tokens"] == 600
+
+
+def test_models_created_is_the_load_second(tmp_path, monkeypatch):
+    _home(monkeypatch, tmp_path)
+    captured: dict = {}
+
+    def download(*, repo_id: str, cache_dir: str) -> str:
+        snapshot = Path(cache_dir) / repo_id
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x")
+        return str(snapshot)
+
+    def serve_http(app, _host, _port):
+        captured["response"] = TestClient(app).get("/v1/models")
+
+    class _Mx:
+        def set_memory_limit(self, _nbytes: int) -> None:
+            return None
+
+        def set_cache_limit(self, _nbytes: int) -> None:
+            return None
+
+        def clear_cache(self) -> None:
+            return None
+
+    class _Embedder:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            return [[0.0] for _row in ids]
+
+        def close(self) -> None:
+            return None
+
+        width = 2
+        max_length = 100
+        vocab_size = 100
+
+    import mlx_router.main as main_mod
+
+    monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
+    monkeypatch.setattr(main_mod.time, "time", lambda: 1_700_000_000.9)
+    deps = Deps(download, _Mx(), serve_http)
+    assert serve(_config(tmp_path), deps) == 0
+    body = captured["response"].json()
+    assert body["data"][0]["created"] == 1_700_000_000
+    assert body["data"][0]["owned_by"] == "mlx-router"
 
 
 def test_serve_wires_socraticode_driver_to_embedder(tmp_path, monkeypatch):
@@ -302,6 +354,7 @@ def test_serve_wires_socraticode_driver_to_embedder(tmp_path, monkeypatch):
 
         width = 2
         max_length = 512
+        vocab_size = 100
 
     import mlx_router.main as main_mod
 
@@ -358,6 +411,7 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
 
         width = 2
         max_length = 2048
+        vocab_size = 100
 
     captured: dict = {}
 
@@ -366,9 +420,9 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
         assert port == 8081
         assert app is not None
         queue = captured["queue"]
-        first = queue.try_submit(["inflight"], time.monotonic())
+        first = queue.try_submit([PreparedInput(ids=(1,), weight=1)], time.monotonic())
         assert started.wait(timeout=2)
-        second = queue.try_submit(["waiting"], time.monotonic())
+        second = queue.try_submit([PreparedInput(ids=(1,), weight=1)], time.monotonic())
         server = EmbeddingServer(uvicorn.Config(app, host=host, port=port))
         server.handle_exit(signal.SIGINT, None)
         assert server.should_exit is True
@@ -385,9 +439,9 @@ def test_sigint_finishes_inflight_and_fails_the_waiter(tmp_path, monkeypatch):
 
     real_create = main_mod.create_app
 
-    def capture_app(model_id, queue, adapt=None):
+    def capture_app(model_id, queue, *args, **kwargs):
         captured["queue"] = queue
-        return real_create(model_id, queue, adapt)
+        return real_create(model_id, queue, *args, **kwargs)
 
     monkeypatch.setattr(main_mod, "create_app", capture_app)
     previous = signal.getsignal(signal.SIGINT)
@@ -433,6 +487,7 @@ def test_failure_after_start_closes_embedder_and_joins(tmp_path, monkeypatch):
 
         width = 2
         max_length = 2048
+        vocab_size = 100
 
     def serve_http(_app, _host, _port):
         raise RuntimeError("serve failed")
@@ -484,6 +539,7 @@ def test_handle_exit_does_not_close_the_queue(tmp_path, monkeypatch):
 
         width = 2
         max_length = 2048
+        vocab_size = 100
 
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
@@ -505,7 +561,7 @@ def test_handle_exit_does_not_close_the_queue(tmp_path, monkeypatch):
             original_close()
 
         queue.close = wrapped_close
-        job = queue.try_submit(["one"], time.monotonic())
+        job = queue.try_submit([PreparedInput(ids=(1,), weight=1)], time.monotonic())
         assert started.wait(timeout=2)
         server = EmbeddingServer(uvicorn.Config(app, host=host, port=port))
         server.handle_exit(signal.SIGINT, None)
@@ -518,9 +574,9 @@ def test_handle_exit_does_not_close_the_queue(tmp_path, monkeypatch):
 
     real_create = main_mod.create_app
 
-    def capture_app(model_id, queue, adapt=None):
+    def capture_app(model_id, queue, *args, **kwargs):
         captured["queue"] = queue
-        return real_create(model_id, queue, adapt)
+        return real_create(model_id, queue, *args, **kwargs)
 
     monkeypatch.setattr(main_mod, "create_app", capture_app)
     monkeypatch.setattr(main_mod, "load_embedder", lambda *_args, **_kwargs: _Embedder())
@@ -544,6 +600,7 @@ def test_keyboard_interrupt_returns_0_after_unload(tmp_path, monkeypatch):
 
         width = 2
         max_length = 2048
+        vocab_size = 100
 
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
@@ -591,6 +648,7 @@ def test_force_exit_does_not_unload_a_live_worker(tmp_path, monkeypatch):
 
         width = 2
         max_length = 2048
+        vocab_size = 100
 
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
@@ -603,7 +661,10 @@ def test_force_exit_does_not_unload_a_live_worker(tmp_path, monkeypatch):
             return None
 
     def serve_http(app, host, port):
-        captured["queue"].try_submit(["blocked"], time.monotonic())
+        captured["queue"].try_submit(
+            [PreparedInput(ids=(1,), weight=1)],
+            time.monotonic(),
+        )
         assert in_embed.wait(timeout=2)
         server = EmbeddingServer(uvicorn.Config(app, host=host, port=port))
         server.handle_exit(signal.SIGINT, None)
@@ -617,9 +678,9 @@ def test_force_exit_does_not_unload_a_live_worker(tmp_path, monkeypatch):
 
     real_create = main_mod.create_app
 
-    def capture_app(model_id, queue, adapt=None):
+    def capture_app(model_id, queue, *args, **kwargs):
         captured["queue"] = queue
-        return real_create(model_id, queue, adapt)
+        return real_create(model_id, queue, *args, **kwargs)
 
     monkeypatch.setattr(main_mod, "create_app", capture_app)
     monkeypatch.setattr(main_mod.os, "_exit", fake_exit)

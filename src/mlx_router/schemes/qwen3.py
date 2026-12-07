@@ -206,6 +206,7 @@ class Qwen3Embedder:
         *,
         width: int,
         max_length: int,
+        vocab_size: int,
     ) -> None:
         self._model = model
         self._tokenizer = tokenizer
@@ -213,6 +214,7 @@ class Qwen3Embedder:
         self._forward = model
         self.width = width
         self.max_length = max_length
+        self.vocab_size = vocab_size
 
     def tokenize(self, texts: list[str]) -> list[list[int]]:
         encoded = self._tokenizer(
@@ -295,6 +297,7 @@ class Qwen3Scheme:
             mx_module,
             width=config.args.hidden_size,
             max_length=max_length,
+            vocab_size=config.args.vocab_size,
         )
         mx_module.eval(model.parameters())
         embedder._forward = mx_module.compile(lambda ids, mask: model(ids, mask))

@@ -47,8 +47,10 @@ def test_chat_mode_and_missing_model_exit_2():
 
 def test_token_caps_default_and_parse():
     cfg = parse_args(["--mode", "embeddings", "--model", "org/name"])
-    assert cfg.max_input_tokens == 2048
+    assert cfg.max_input_tokens == 8192
     assert cfg.max_queue_tokens == 8192
+    assert cfg.max_request_inputs == 2048
+    assert cfg.max_request_tokens == 300000
     custom = parse_args(
         [
             "--mode",
@@ -59,10 +61,16 @@ def test_token_caps_default_and_parse():
             "100",
             "--max-queue-tokens",
             "400",
+            "--max-request-inputs",
+            "4",
+            "--max-request-tokens",
+            "50",
         ]
     )
     assert custom.max_input_tokens == 100
     assert custom.max_queue_tokens == 400
+    assert custom.max_request_inputs == 4
+    assert custom.max_request_tokens == 50
 
 
 def test_queue_cap_below_input_cap_exits_2(capsys):
@@ -115,6 +123,53 @@ def test_non_positive_token_caps_exit_2(capsys):
             ]
         )
     assert negative.value.code == 2
+
+
+def test_request_caps_do_not_have_to_track_the_queue_or_the_input_cap():
+    cfg = parse_args(
+        [
+            "--mode",
+            "embeddings",
+            "--model",
+            "org/name",
+            "--max-input-tokens",
+            "8192",
+            "--max-queue-tokens",
+            "8192",
+            "--max-request-tokens",
+            "100",
+        ]
+    )
+    assert cfg.max_request_tokens == 100
+
+
+def test_non_positive_request_caps_exit_2(capsys):
+    with pytest.raises(SystemExit) as inputs:
+        parse_args(
+            [
+                "--mode",
+                "embeddings",
+                "--model",
+                "org/name",
+                "--max-request-inputs",
+                "0",
+            ]
+        )
+    assert inputs.value.code == 2
+    assert "at least 1" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as tokens:
+        parse_args(
+            [
+                "--mode",
+                "embeddings",
+                "--model",
+                "org/name",
+                "--max-request-tokens",
+                "0",
+            ]
+        )
+    assert tokens.value.code == 2
+    assert "at least 1" in capsys.readouterr().err
 
 
 def test_socraticode_driver_requires_a_query_task(capsys):

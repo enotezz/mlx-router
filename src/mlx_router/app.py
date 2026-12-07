@@ -12,7 +12,13 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from mlx_router.errors import openai_error
-from mlx_router.limits import MAX_BODY_BYTES, MAX_INPUT_ITEMS
+from mlx_router.limits import MAX_BODY_BYTES
+from mlx_router.prepare import (
+    PreparedInput,
+    RequestError,
+    encode_embeddings,
+    prepare_embeddings,
+)
 from mlx_router.queue import (
     BatchQueue,
     Busy,
@@ -20,24 +26,21 @@ from mlx_router.queue import (
     InputTooLong,
     RequestExpired,
     ShuttingDown,
-    estimate_tokens,
 )
 
 
-def _error(message: str, type_: str, code: str, status: int) -> JSONResponse:
-    return JSONResponse(openai_error(message, type_, code), status_code=status)
-
-
-def _texts(raw: object) -> list[str] | None:
-    if isinstance(raw, str):
-        return [raw]
-    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
-        return list(raw)
-    return None
+def _error(
+    message: str,
+    type_: str,
+    code: str,
+    status: int,
+    param: str | None = None,
+) -> JSONResponse:
+    return JSONResponse(openai_error(message, type_, code, param), status_code=status)
 
 
 def _too_large() -> JSONResponse:
-    return _error("request too large", "invalid_request_error", "request_too_large", 413)
+    return _error("request too large", "invalid_request_error", "request_too_large", 400)
 
 
 async def _read_capped(request: Request) -> bytes | JSONResponse:
@@ -58,7 +61,7 @@ async def _read_capped(request: Request) -> bytes | JSONResponse:
     return b"".join(chunks)
 
 
-async def _embed_groups(queue: BatchQueue, groups: list[list[str]]) -> list:
+async def _embed_groups(queue: BatchQueue, groups: list[list[PreparedInput]]) -> list:
     vectors: list = []
     started: float | None = None
     for index, group in enumerate(groups):
@@ -84,16 +87,42 @@ async def _embed_groups(queue: BatchQueue, groups: list[list[str]]) -> list:
     return vectors
 
 
+def _adapt_strings(raw: object, adapt: Callable[[str], str]) -> object | None:
+    if isinstance(raw, str):
+        return adapt(raw)
+    if isinstance(raw, list) and raw and all(isinstance(item, str) for item in raw):
+        return [adapt(item) for item in raw]
+    return None
+
+
 def create_app(
     model_id: str,
     queue: BatchQueue,
+    embedder: object,
+    created: int,
+    *,
+    max_request_inputs: int,
+    max_request_tokens: int,
     adapt: Callable[[str], str] | None = None,
 ) -> Starlette:
+    tokenize_lock = threading.Lock()
+
+    def tokenize(texts: list[str]) -> list[list[int]]:
+        with tokenize_lock:
+            return embedder.tokenize(texts)
+
     async def models(_request: Request) -> JSONResponse:
         return JSONResponse(
             {
                 "object": "list",
-                "data": [{"id": model_id, "object": "model"}],
+                "data": [
+                    {
+                        "id": model_id,
+                        "object": "model",
+                        "created": created,
+                        "owned_by": "mlx-router",
+                    }
+                ],
             }
         )
 
@@ -107,37 +136,48 @@ def create_app(
             return _error("invalid input", "invalid_request_error", "invalid_input", 400)
         if not isinstance(body, dict):
             return _error("invalid input", "invalid_request_error", "invalid_input", 400)
-        if body.get("model") != model_id:
-            return _error(
-                "model not found",
-                "invalid_request_error",
-                "model_not_found",
-                404,
-            )
-        if "input" not in body:
-            return _error("invalid input", "invalid_request_error", "invalid_input", 400)
-        texts = _texts(body["input"])
-        if texts is None:
-            return _error("invalid input", "invalid_request_error", "invalid_input", 400)
-        if adapt is not None:
-            texts = [adapt(text) for text in texts]
-        if len(texts) > MAX_INPUT_ITEMS:
-            return _error("too many inputs", "invalid_request_error", "too_many_inputs", 400)
+        if adapt is not None and "input" in body:
+            adapted = _adapt_strings(body["input"], adapt)
+            if adapted is not None:
+                body = {**body, "input": adapted}
         try:
-            groups = queue.split(texts)
+            prepared = await asyncio.to_thread(
+                prepare_embeddings,
+                body,
+                model_id=model_id,
+                width=embedder.width,
+                vocab_size=embedder.vocab_size,
+                max_input_tokens=queue.max_input_tokens,
+                max_request_inputs=max_request_inputs,
+                max_request_tokens=max_request_tokens,
+                tokenize=tokenize,
+            )
+        except Exception:
+            return _error("embedding failed", "server_error", "internal_error", 500)
+        if isinstance(prepared, RequestError):
+            return _error(
+                prepared.message,
+                prepared.type,
+                prepared.code,
+                prepared.status,
+                prepared.param,
+            )
+        try:
+            groups = queue.split(list(prepared.items))
         except EmptyInput:
-            return _error("empty input", "invalid_request_error", "empty_input", 400)
+            return _error("empty input", "invalid_request_error", "empty_input", 400, "input")
         except InputTooLong:
             return _error(
                 "context length exceeded",
                 "invalid_request_error",
                 "context_length_exceeded",
                 400,
+                "input",
             )
         try:
             vectors = await _embed_groups(queue, groups)
         except Busy:
-            return _error("server busy", "server_error", "busy", 429)
+            return _error("server busy", "rate_limit_error", "rate_limit_exceeded", 429)
         except RequestExpired:
             return _error("request expired", "server_error", "timeout", 408)
         except ShuttingDown:
@@ -148,18 +188,25 @@ def create_app(
                 "invalid_request_error",
                 "context_length_exceeded",
                 400,
+                "input",
             )
         except Exception:
             return _error("embedding failed", "server_error", "internal_error", 500)
-        estimated = sum(estimate_tokens(text) for text in texts)
+        encoded = encode_embeddings(
+            vectors,
+            dimensions=prepared.dimensions,
+            encoding_format=prepared.encoding_format,
+            width=embedder.width,
+        )
+        usage = prepared.usage_tokens
         payload = {
             "object": "list",
             "model": model_id,
             "data": [
                 {"object": "embedding", "index": index, "embedding": vector}
-                for index, vector in enumerate(vectors)
+                for index, vector in enumerate(encoded)
             ],
-            "usage": {"prompt_tokens": estimated, "total_tokens": estimated},
+            "usage": {"prompt_tokens": usage, "total_tokens": usage},
         }
         return Response(
             await asyncio.to_thread(json.dumps, payload),
