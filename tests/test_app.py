@@ -242,6 +242,40 @@ def test_waiting_does_not_block_a_second_request():
     assert sorted(response.status_code for response in done) == [200, 200]
 
 
+def test_split_rejected_when_queue_is_full_leaves_queue_unchanged():
+    queue = BatchQueue(ttl_seconds=30, max_requests=1, batch_max_tokens=1)
+    queue.try_submit(["held"], now=0)
+    response = _client(queue).post(
+        "/v1/embeddings",
+        json={"model": MODEL, "input": ["ab", "cd"]},
+    )
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "busy"
+    assert [job.texts for job in queue.pop_batch(now=0)] == [("held",)]
+
+
+def test_input_list_over_batch_cap_is_split_in_order():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=4)
+    worker = _EmbedWorker(queue)
+    worker.start()
+    texts = ["ab", "cd", "ef", "gh", "ij"]
+    try:
+        response = _client(queue).post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": texts},
+        )
+    finally:
+        worker.stop()
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["index"] for item in body["data"]] == [0, 1, 2, 3, 4]
+    assert [item["embedding"] for item in body["data"]] == [[0.25, 0.5]] * 5
+    flat = [text for job in worker.embedded for text in job]
+    assert flat == texts
+    assert all(sum(estimate_tokens(text) for text in job) <= 4 for job in worker.embedded)
+    assert queue.pop_batch(now=0) == []
+
+
 def test_empty_and_too_long_are_400():
     queue = BatchQueue(ttl_seconds=30, max_input_tokens=2)
     client = _client(queue)
