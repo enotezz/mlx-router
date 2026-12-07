@@ -44,9 +44,7 @@ class Attention(nn.Module):
         queries = self.q_norm(queries.reshape(batch, length, self.n_heads, -1)).transpose(
             0, 2, 1, 3
         )
-        keys = self.k_norm(keys.reshape(batch, length, self.n_kv_heads, -1)).transpose(
-            0, 2, 1, 3
-        )
+        keys = self.k_norm(keys.reshape(batch, length, self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
         values = values.reshape(batch, length, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
         queries = self.rope(queries)
         keys = self.rope(keys)
@@ -127,14 +125,8 @@ class Qwen3Embedder:
             raise InputTooLong("input longer than max_length")
         pad_id = self._tokenizer.pad_token_id
         padded_length = max(len(row) for row in batch)
-        ids = [
-            row + [pad_id] * (padded_length - len(row))
-            for row in batch
-        ]
-        mask = [
-            [1] * len(row) + [0] * (padded_length - len(row))
-            for row in batch
-        ]
+        ids = [row + [pad_id] * (padded_length - len(row)) for row in batch]
+        mask = [[1] * len(row) + [0] * (padded_length - len(row)) for row in batch]
         hidden = self._model(self._mx.array(ids), self._mx.array(mask))
         index = self._mx.array(mask).sum(axis=-1) - 1
         pooled = hidden[self._mx.arange(len(batch)), index]

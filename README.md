@@ -16,9 +16,13 @@ pip install -e ".[dev]"
 mlx-router --mode embeddings \
   --model mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ \
   --max-memory-gb 4 \
+  --max-input-tokens 2048 \
+  --max-queue-tokens 8192 \
   --ttl 30 \
   --port 8081
 ```
+
+`--max-input-tokens` defaults to 2048. `--max-queue-tokens` defaults to 8192.
 
 The process binds to `127.0.0.1`. `--cache-dir` defaults to `~/.cache/huggingface`, which is this process's cache root: repos are stored directly under that directory, not under `~/.cache/huggingface/hub`. Reusing an existing hub cache means `--cache-dir ~/.cache/huggingface/hub`. A second process exits instead of loading another snapshot.
 
@@ -53,9 +57,11 @@ LMSTUDIO_URL=http://127.0.0.1:8081/v1
 
 Install is the command in [Run](#run).
 
-`python -m pytest -m "not smoke"` runs the suite and prints branch coverage for `mlx_router`. `ruff check .` and `ruff format --check .` are the lint and format checks.
+`python -m pytest -m "not smoke and not oracle"` runs the suite and prints branch coverage for `mlx_router`. `ruff check .` and `ruff format --check .` are the lint and format checks.
 
 The smoke test does not start the server. Start the command in [Run](#run), then run `MLX_ROUTER_SMOKE=1 python -m pytest -m smoke -v --no-cov`. Without that variable the smoke test is skipped.
+
+The oracle extra is `pip install -e ".[oracle]"` and it pulls GPL-3; the base install does not. The oracle command is `MLX_ROUTER_ORACLE=1 python -m pytest -m oracle -v --no-cov`.
 
 ## Next
 

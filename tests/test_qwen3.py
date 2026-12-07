@@ -33,9 +33,7 @@ class _ExplodingModel:
 
 
 def test_embed_rejects_overlong_ids():
-    embedder = Qwen3Embedder(
-        _ExplodingModel(), object(), object(), width=4, max_length=2
-    )
+    embedder = Qwen3Embedder(_ExplodingModel(), object(), object(), width=4, max_length=2)
     with pytest.raises(InputTooLong):
         embedder.embed([[1, 2, 3]])
 
