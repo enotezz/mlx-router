@@ -1,0 +1,101 @@
+import math
+
+import pytest
+
+from mlx_router.errors import InputTooLong
+from mlx_router.schemes.config import ModelArgs
+from mlx_router.schemes.qwen3 import Qwen3Embedder, Qwen3Model
+
+
+class _RecordingTokenizer:
+    def __init__(self) -> None:
+        self.kwargs = None
+
+    def __call__(self, texts, **kwargs):
+        self.kwargs = kwargs
+        assert texts == ["hi"]
+        return {"input_ids": [[4, 5]]}
+
+
+def test_tokenize_does_not_append_im_end():
+    tokenizer = _RecordingTokenizer()
+    embedder = Qwen3Embedder(object(), tokenizer, object(), width=4, max_length=8)
+    assert embedder.tokenize(["hi"]) == [[4, 5]]
+    assert tokenizer.kwargs["add_special_tokens"] is True
+    assert tokenizer.kwargs["padding"] is False
+    assert tokenizer.kwargs["truncation"] is False
+    assert 151645 not in embedder.tokenize(["hi"])[0]
+
+
+class _ExplodingModel:
+    def __call__(self, *args, **kwargs):
+        raise AssertionError("model must not be called")
+
+
+def test_embed_rejects_overlong_ids():
+    embedder = Qwen3Embedder(
+        _ExplodingModel(), object(), object(), width=4, max_length=2
+    )
+    with pytest.raises(InputTooLong):
+        embedder.embed([[1, 2, 3]])
+
+
+def _cosine(left: list[float], right: list[float]) -> float:
+    dot = sum(a * b for a, b in zip(left, right, strict=True))
+    left_norm = math.sqrt(sum(a * a for a in left))
+    right_norm = math.sqrt(sum(b * b for b in right))
+    return dot / (left_norm * right_norm)
+
+
+def _l2(row: list[float]) -> float:
+    return math.sqrt(sum(value * value for value in row))
+
+
+class _PadTokenizer:
+    pad_token_id = 0
+
+
+def test_right_pad_matches_the_unpadded_row():
+    import mlx.core as mx
+
+    args = ModelArgs(
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        intermediate_size=64,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        vocab_size=32,
+        max_position_embeddings=64,
+    )
+    model = Qwen3Model(args)
+    embedder = Qwen3Embedder(model, _PadTokenizer(), mx, width=32, max_length=64)
+    short = [1, 2, 3]
+    long = [4, 5, 6, 7, 8]
+    alone = embedder.embed([short])[0]
+    batched = embedder.embed([short, long])
+    long_alone = embedder.embed([long])[0]
+    assert _cosine(batched[0], alone) >= 0.9999
+    assert _cosine(batched[1], long_alone) >= 0.9999
+    assert abs(_l2(alone) - 1) < 1e-4
+    assert abs(_l2(batched[0]) - 1) < 1e-4
+    assert abs(_l2(batched[1]) - 1) < 1e-4
+    assert abs(_l2(long_alone) - 1) < 1e-4
+
+
+def test_close_drops_the_module_and_clears_cache(monkeypatch):
+    calls = []
+
+    class _Mx:
+        def clear_cache(self) -> None:
+            calls.append("clear_cache")
+
+    monkeypatch.setattr(
+        "mlx_router.schemes.qwen3.gc.collect",
+        lambda: calls.append("gc.collect"),
+    )
+    embedder = Qwen3Embedder(object(), object(), _Mx(), width=4, max_length=8)
+    embedder.close()
+    assert calls == ["clear_cache", "gc.collect"]
