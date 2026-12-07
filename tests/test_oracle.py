@@ -48,7 +48,9 @@ def test_qwen3_matches_mlx_embeddings_on_the_dwq_snapshot():
         return embedder.embed(embedder.tokenize(texts))
 
     def oracle_vectors(texts: list[str]) -> list[list[float]]:
-        generated = mlx_embeddings.generate(model, tokenizer, texts, truncation=False)
+        generated = mlx_embeddings.generate(
+            model, tokenizer, texts, max_length=2048, truncation=False
+        )
         return _rows(generated)
 
     scheme_alone = [scheme_vectors([text])[0] for text in TEXTS]

@@ -83,6 +83,20 @@ def test_right_pad_matches_the_unpadded_row():
     assert abs(_l2(long_alone) - 1) < 1e-4
 
 
+def test_score_mask_is_causal_and_drops_pad_keys():
+    import mlx.core as mx
+
+    from mlx_router.schemes.qwen3 import _score_mask
+
+    score = _score_mask(mx.array([[1, 1, 0]]))
+    assert tuple(score.shape) == (1, 1, 3, 3)
+    assert score[0, 0].tolist() == [
+        [True, False, False],
+        [True, True, False],
+        [True, True, False],
+    ]
+
+
 def _small_args() -> ModelArgs:
     return ModelArgs(
         hidden_size=32,
@@ -170,19 +184,26 @@ def test_load_drops_lm_head(tmp_path, monkeypatch):
 def test_load_quantizes_before_load_weights(tmp_path, monkeypatch):
     import mlx.core as mx
     import mlx.nn as nn
+    import mlx.utils as mx_utils
 
     from mlx_router.schemes.config import ModelConfig
     from mlx_router.schemes.qwen3 import Qwen3Scheme
 
-    snapshot = _save_snapshot(tmp_path, _float_weights())
+    source = Qwen3Model(_small_args())
+    nn.quantize(source, bits=4, group_size=32)
+    snapshot = _save_snapshot(tmp_path, dict(mx_utils.tree_flatten(source.parameters())))
     order = []
+    real_quantize = nn.quantize
+    real_load_weights = nn.Module.load_weights
 
     def quantize(model, **kwargs):
         order.append(("quantize", kwargs["bits"], kwargs["group_size"]))
-
-    real_load_weights = nn.Module.load_weights
+        return real_quantize(model, **kwargs)
 
     def load_weights(self, file_or_weights, strict=True):
+        names = [name for name, _ in mx_utils.tree_flatten(self.parameters())]
+        assert "embed_tokens.scales" in names
+        assert "embed_tokens.biases" in names
         order.append("load_weights")
         return real_load_weights(self, file_or_weights, strict=strict)
 
@@ -201,11 +222,11 @@ def test_load_quantizes_before_load_weights(tmp_path, monkeypatch):
         model_type="qwen3",
         args=_small_args(),
         quant_bits=4,
-        quant_group_size=64,
+        quant_group_size=32,
         use_sliding_window=False,
     )
     Qwen3Scheme().load(snapshot, config, max_length=64, mx_module=mx)
-    assert order[0] == ("quantize", 4, 64)
+    assert order[0] == ("quantize", 4, 32)
     assert order[1] == "load_weights"
 
 
@@ -247,6 +268,61 @@ def test_load_strips_model_prefix(tmp_path, monkeypatch):
     assert "embed_tokens.scales" in names
     assert "embed_tokens.biases" in names
     assert not any(name.startswith("lm_head") or name.startswith("model.") for name in names)
+    assert mx.array_equal(loaded["embed_tokens.weight"], saved["embed_tokens.weight"]).item()
+
+
+def test_load_embedder_loads_a_prefixed_snapshot(tmp_path, monkeypatch):
+    import json
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    import mlx.utils as mx_utils
+
+    from mlx_router.schemes.load import load_embedder
+    from mlx_router.schemes.qwen3 import Qwen3Scheme
+
+    args = _small_args()
+    source = Qwen3Model(args)
+    nn.quantize(source, bits=4, group_size=32)
+    saved = dict(mx_utils.tree_flatten(source.parameters()))
+    weights = {f"model.{key}": value for key, value in saved.items()}
+    weights["lm_head.weight"] = mx.zeros((args.vocab_size, args.hidden_size))
+    snapshot = _save_snapshot(tmp_path, weights)
+    snapshot.joinpath("config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "hidden_size": args.hidden_size,
+                "num_hidden_layers": args.num_hidden_layers,
+                "num_attention_heads": args.num_attention_heads,
+                "num_key_value_heads": args.num_key_value_heads,
+                "head_dim": args.head_dim,
+                "intermediate_size": args.intermediate_size,
+                "rms_norm_eps": args.rms_norm_eps,
+                "rope_theta": args.rope_theta,
+                "vocab_size": args.vocab_size,
+                "max_position_embeddings": args.max_position_embeddings,
+                "quantization": {"bits": 4, "group_size": 32},
+            }
+        )
+    )
+
+    class _Tokenizer:
+        pad_token_id = 0
+        padding_side = "left"
+
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: _Tokenizer(),
+    )
+    embedder = load_embedder(
+        snapshot,
+        max_length=64,
+        mx_module=mx,
+        entries=[("qwen3", Qwen3Scheme)],
+    )
+    loaded = dict(mx_utils.tree_flatten(embedder._model.parameters()))
+    assert embedder.width == args.hidden_size
     assert mx.array_equal(loaded["embed_tokens.weight"], saved["embed_tokens.weight"]).item()
 
 

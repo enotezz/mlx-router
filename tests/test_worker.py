@@ -210,6 +210,67 @@ def test_retry_embeds_stored_ids_without_tokenizing_again():
     assert not thread.is_alive()
 
 
+def test_bad_id_row_fails_only_that_job():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    now = time.monotonic()
+    good = queue.try_submit(["ab"], now=now)
+    bad = queue.try_submit(["bad"], now=now)
+
+    class _Ids:
+        def __init__(self) -> None:
+            self.calls: list[list[list[int]]] = []
+
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            if "bad" in texts:
+                return [1]
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            self.calls.append([list(row) for row in ids])
+            return [[0.5] for _row in ids]
+
+        max_length = 2048
+
+    embedder = _Ids()
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
+    thread.start()
+    assert good.future.result(timeout=2) == [[0.5]]
+    assert isinstance(bad.future.exception(timeout=1), TypeError)
+    stop.set()
+    thread.join(timeout=2)
+    assert embedder.calls == [[[1]]]
+    assert not thread.is_alive()
+
+
+def test_row_count_mismatch_does_not_embed_again():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    now = time.monotonic()
+    first = queue.try_submit(["aa"], now=now)
+    second = queue.try_submit(["bb"], now=now)
+    calls = {"n": 0}
+
+    class _Short:
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            calls["n"] += 1
+            return []
+
+        max_length = 2048
+
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, _Short(), stop))
+    thread.start()
+    assert isinstance(first.future.exception(timeout=2), RuntimeError)
+    assert isinstance(second.future.exception(timeout=1), RuntimeError)
+    stop.set()
+    thread.join(timeout=2)
+    assert calls["n"] == 1
+    assert not thread.is_alive()
+
+
 def test_worker_continues_after_pop_batch_raises():
     queue = BatchQueue(ttl_seconds=30)
     real_pop = queue.pop_batch

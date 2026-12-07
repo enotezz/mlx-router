@@ -58,19 +58,17 @@ def run_worker(
             for job in pending:
                 try:
                     ids = embedder.tokenize(list(job.texts))
+                    if any(len(row) > embedder.max_length for row in ids):
+                        raise InputTooLong()
                 except Exception as exc:
                     _fail(job, exc)
                     continue
-                if any(len(row) > embedder.max_length for row in ids):
-                    _fail(job, InputTooLong())
-                else:
-                    accepted.append(job)
-                    stored.append(ids)
+                accepted.append(job)
+                stored.append(ids)
             if accepted:
                 flat = [row for ids in stored for row in ids]
                 try:
                     rows = embedder.embed(flat)
-                    _assign(accepted, rows)
                 except Exception:
                     for job, ids in zip(accepted, stored, strict=True):
                         if job.future.done():
@@ -79,6 +77,12 @@ def run_worker(
                             part = embedder.embed(ids)
                             _assign([job], part)
                         except Exception as exc:
+                            _fail(job, exc)
+                else:
+                    try:
+                        _assign(accepted, rows)
+                    except Exception as exc:
+                        for job in accepted:
                             _fail(job, exc)
             if stop.is_set():
                 return
