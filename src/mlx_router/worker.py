@@ -55,16 +55,42 @@ def run_worker(
             pending = [job for job in batch if not job.future.done()]
             accepted: list[Job] = []
             stored: list[list[list[int]]] = []
-            for job in pending:
+            batched_ids: list[list[int]] | None = None
+            if pending:
+                texts = [text for job in pending for text in job.texts]
                 try:
-                    ids = embedder.tokenize(list(job.texts))
-                    if any(len(row) > embedder.max_length for row in ids):
-                        raise InputTooLong()
-                except Exception as exc:
-                    _fail(job, exc)
-                    continue
-                accepted.append(job)
-                stored.append(ids)
+                    batched_ids = embedder.tokenize(texts)
+                    if len(batched_ids) != len(texts):
+                        raise RuntimeError(
+                            f"expected {len(texts)} token rows, got {len(batched_ids)}"
+                        )
+                except Exception:
+                    batched_ids = None
+            if batched_ids is None:
+                for job in pending:
+                    try:
+                        ids = embedder.tokenize(list(job.texts))
+                        if any(len(row) > embedder.max_length for row in ids):
+                            raise InputTooLong()
+                    except Exception as exc:
+                        _fail(job, exc)
+                        continue
+                    accepted.append(job)
+                    stored.append(ids)
+            else:
+                offset = 0
+                for job in pending:
+                    count = len(job.texts)
+                    ids = batched_ids[offset : offset + count]
+                    offset += count
+                    try:
+                        if any(len(row) > embedder.max_length for row in ids):
+                            raise InputTooLong()
+                    except Exception as exc:
+                        _fail(job, exc)
+                        continue
+                    accepted.append(job)
+                    stored.append(ids)
             if accepted:
                 flat = [row for ids in stored for row in ids]
                 try:

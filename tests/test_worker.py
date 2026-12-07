@@ -176,6 +176,42 @@ def test_tokenizer_error_fails_only_that_job():
     assert not thread.is_alive()
 
 
+def test_batch_tokenizes_once_then_falls_back_per_job():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    now = time.monotonic()
+    good = queue.try_submit(["ab"], now=now)
+    bad = queue.try_submit(["bad"], now=now)
+    tokenize_calls: list[list[str]] = []
+
+    class _Batch:
+        def __init__(self) -> None:
+            self.calls: list[list[list[int]]] = []
+
+        def tokenize(self, texts: list[str]) -> list[list[int]]:
+            tokenize_calls.append(list(texts))
+            if "bad" in texts:
+                raise RuntimeError("tokenize")
+            return [[1] for _text in texts]
+
+        def embed(self, ids: list[list[int]]) -> list[list[float]]:
+            self.calls.append([list(row) for row in ids])
+            return [[0.5] for _row in ids]
+
+        max_length = 2048
+
+    embedder = _Batch()
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
+    thread.start()
+    assert good.future.result(timeout=2) == [[0.5]]
+    assert str(bad.future.exception(timeout=1)) == "tokenize"
+    stop.set()
+    thread.join(timeout=2)
+    assert tokenize_calls == [["ab", "bad"], ["ab"], ["bad"]]
+    assert embedder.calls == [[[1]]]
+    assert not thread.is_alive()
+
+
 def test_retry_embeds_stored_ids_without_tokenizing_again():
     queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
     now = time.monotonic()
@@ -205,7 +241,7 @@ def test_retry_embeds_stored_ids_without_tokenizing_again():
     assert second.future.result(timeout=2) == [[1.0]]
     stop.set()
     thread.join(timeout=2)
-    assert tokenize_calls == [["aa"], ["bb"]]
+    assert tokenize_calls == [["aa", "bb"]]
     assert embed_calls[1:] == [[[1]], [[1]]]
     assert not thread.is_alive()
 
