@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import InvalidStateError
 
 from mlx_router.engine import Embedder
 from mlx_router.queue import BatchQueue, Job
@@ -24,13 +25,21 @@ def _assign(batch: list[Job], rows: list[list[float]]) -> None:
     if offset != len(rows):
         raise RuntimeError(f"expected {offset} embeddings, got {len(rows)}")
     for job, part in zip(batch, parts, strict=True):
-        if not job.future.done():
+        if job.future.done():
+            continue
+        try:
             job.future.set_result(part)
+        except InvalidStateError:
+            continue
 
 
 def _fail(job: Job, exc: BaseException) -> None:
-    if not job.future.done():
+    if job.future.done():
+        return
+    try:
         job.future.set_exception(exc)
+    except InvalidStateError:
+        return
 
 
 def run_worker(

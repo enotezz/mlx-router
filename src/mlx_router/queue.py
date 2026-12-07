@@ -1,7 +1,7 @@
 import threading
 import time
 from collections import deque
-from concurrent.futures import Future
+from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass
 
 from mlx_router.errors import (
@@ -130,7 +130,10 @@ class BatchQueue:
     def _complete(self, job: Job, exc: BaseException) -> None:
         if job.future.done():
             return
-        job.future.set_exception(exc)
+        try:
+            job.future.set_exception(exc)
+        except InvalidStateError:
+            return
 
     def _expire(self, job: Job) -> None:
         self._complete(job, RequestExpired())

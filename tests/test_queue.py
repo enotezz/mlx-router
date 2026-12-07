@@ -1,5 +1,6 @@
 import threading
 import time
+from concurrent.futures import InvalidStateError
 
 import pytest
 
@@ -259,3 +260,16 @@ def test_pop_batch_ignores_a_cancelled_expired_future():
     job = queue.try_submit(["aa"], now=0)
     job.future.cancel()
     assert queue.pop_batch(now=5) == []
+
+
+def test_close_continues_when_set_exception_raises_invalid_state():
+    queue = BatchQueue(ttl_seconds=30)
+    first = queue.try_submit(["aa"], now=0)
+    second = queue.try_submit(["bb"], now=0)
+
+    def raise_invalid(_exc: BaseException) -> None:
+        raise InvalidStateError()
+
+    first.future.set_exception = raise_invalid  # type: ignore[method-assign]
+    queue.close()
+    assert isinstance(second.future.exception(timeout=0), ShuttingDown)
