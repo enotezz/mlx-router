@@ -39,8 +39,6 @@ def prepare_embeddings(
     max_request_tokens: int,
     tokenize: Callable[[list[str]], list[list[int]]],
 ) -> PreparedRequest | RequestError:
-    from mlx_router.queue import estimate_tokens
-
     if body.get("model") != model_id:
         return _error("model not found", "model_not_found", "model", 404)
 
@@ -63,7 +61,7 @@ def prepare_embeddings(
     if kind in {"string", "strings"}:
         raw_rows = tokenize(texts)
         built = [tuple(row) for row in raw_rows]
-        weights = [estimate_tokens(text) for text in texts]
+        weights = [len(row) for row in built]
     else:
         for row in rows:
             if any(token < 0 or token >= vocab_size for token in row):
@@ -72,8 +70,6 @@ def prepare_embeddings(
         weights = [len(row) for row in built]
 
     if any(len(row) > max_input_tokens for row in built):
-        return _error("context length exceeded", "context_length_exceeded", "input", 400)
-    if kind in {"string", "strings"} and any(weight > max_input_tokens for weight in weights):
         return _error("context length exceeded", "context_length_exceeded", "input", 400)
 
     usage = sum(len(row) for row in built)

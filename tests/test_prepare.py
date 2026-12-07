@@ -59,7 +59,7 @@ def test_string_includes_the_appended_end_token_in_usage_only():
     assert len(prepared.items) == 1
     assert prepared.items[0].ids[-1] == 99
     assert prepared.usage_tokens == len(prepared.items[0].ids)
-    assert prepared.items[0].weight == 1
+    assert prepared.items[0].weight == len(prepared.items[0].ids)
     assert tokenizer.calls == [["ab"]]
 
 
@@ -171,11 +171,12 @@ def test_too_many_inputs_skips_tokenize():
     assert error.param == "input"
 
 
-def test_estimate_over_cap_with_a_short_tokenization():
+def test_short_ids_are_admitted_when_the_old_estimate_would_fail():
     tokenizer = _Tokenizer(rows=[[1]])
-    error = _err({"model": MODEL, "input": "a" * 40}, tokenizer, max_input_tokens=8)
-    assert error.code == "context_length_exceeded"
-    assert error.param == "input"
+    prepared = _ok({"model": MODEL, "input": "a" * 40}, tokenizer, max_input_tokens=8)
+    assert prepared.items[0].ids == (1,)
+    assert prepared.items[0].weight == 1
+    assert prepared.usage_tokens == 1
 
 
 def test_real_length_over_cap_includes_the_end_token():
