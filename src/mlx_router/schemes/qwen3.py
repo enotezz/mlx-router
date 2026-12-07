@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import mlx.core as mx
@@ -30,6 +31,65 @@ def bucket_length(length: int, max_length: int) -> int:
     return edges[-1]
 
 
+@dataclass(frozen=True)
+class AffineQuant:
+    bits: int
+    group_size: int
+    paths: frozenset[str]
+
+
+def quantized_paths(weights: dict) -> frozenset[str]:
+    suffix = ".scales"
+    return frozenset(key[: -len(suffix)] for key in weights if key.endswith(suffix))
+
+
+def affine_shell_linear(
+    input_dims: int, output_dims: int, quant: AffineQuant
+) -> nn.QuantizedLinear:
+    layer = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+    nn.Module.__init__(layer)
+    layer.group_size = quant.group_size
+    layer.bits = quant.bits
+    layer.mode = "affine"
+    groups = input_dims // quant.group_size
+    packed = input_dims * quant.bits // 32
+    layer.weight = mx.zeros((output_dims, packed), dtype=mx.uint32)
+    layer.scales = mx.zeros((output_dims, groups), dtype=mx.float32)
+    layer.biases = mx.zeros((output_dims, groups), dtype=mx.float32)
+    layer.freeze()
+    return layer
+
+
+def affine_shell_embedding(
+    num_embeddings: int, dims: int, quant: AffineQuant
+) -> nn.QuantizedEmbedding:
+    layer = nn.QuantizedEmbedding.__new__(nn.QuantizedEmbedding)
+    nn.Module.__init__(layer)
+    layer.group_size = quant.group_size
+    layer.bits = quant.bits
+    layer.mode = "affine"
+    groups = dims // quant.group_size
+    packed = dims * quant.bits // 32
+    layer.weight = mx.zeros((num_embeddings, packed), dtype=mx.uint32)
+    layer.scales = mx.zeros((num_embeddings, groups), dtype=mx.float32)
+    layer.biases = mx.zeros((num_embeddings, groups), dtype=mx.float32)
+    layer.num_embeddings = num_embeddings
+    layer.dims = dims
+    layer.freeze()
+    return layer
+
+
+def _projection(
+    path: str,
+    input_dims: int,
+    output_dims: int,
+    quant: AffineQuant | None,
+) -> nn.Linear | nn.QuantizedLinear:
+    if quant is not None and path in quant.paths:
+        return affine_shell_linear(input_dims, output_dims, quant)
+    return nn.Linear(input_dims, output_dims, bias=False)
+
+
 def _score_mask(attention_mask: mx.array) -> mx.array:
     """Causal mask with pad keys removed. Shape (batch, 1, query, key)."""
     length = attention_mask.shape[1]
@@ -41,17 +101,22 @@ def _score_mask(attention_mask: mx.array) -> mx.array:
 
 
 class Attention(nn.Module):
-    def __init__(self, args: ModelArgs) -> None:
+    def __init__(
+        self,
+        args: ModelArgs,
+        quant: AffineQuant | None = None,
+        path: str = "",
+    ) -> None:
         super().__init__()
         dim = args.hidden_size
         self.n_heads = args.num_attention_heads
         self.n_kv_heads = args.num_key_value_heads
         head_dim = args.head_dim
         self.scale = head_dim**-0.5
-        self.q_proj = nn.Linear(dim, self.n_heads * head_dim, bias=False)
-        self.k_proj = nn.Linear(dim, self.n_kv_heads * head_dim, bias=False)
-        self.v_proj = nn.Linear(dim, self.n_kv_heads * head_dim, bias=False)
-        self.o_proj = nn.Linear(self.n_heads * head_dim, dim, bias=False)
+        self.q_proj = _projection(f"{path}.q_proj", dim, self.n_heads * head_dim, quant)
+        self.k_proj = _projection(f"{path}.k_proj", dim, self.n_kv_heads * head_dim, quant)
+        self.v_proj = _projection(f"{path}.v_proj", dim, self.n_kv_heads * head_dim, quant)
+        self.o_proj = _projection(f"{path}.o_proj", self.n_heads * head_dim, dim, quant)
         self.q_norm = nn.RMSNorm(head_dim, eps=args.rms_norm_eps)
         self.k_norm = nn.RMSNorm(head_dim, eps=args.rms_norm_eps)
         self.rope = nn.RoPE(head_dim, traditional=False, base=args.rope_theta)
@@ -76,21 +141,32 @@ class Attention(nn.Module):
 
 
 class MLP(nn.Module):
-    def __init__(self, dim: int, hidden_dim: int) -> None:
+    def __init__(
+        self,
+        dim: int,
+        hidden_dim: int,
+        quant: AffineQuant | None = None,
+        path: str = "",
+    ) -> None:
         super().__init__()
-        self.gate_proj = nn.Linear(dim, hidden_dim, bias=False)
-        self.up_proj = nn.Linear(dim, hidden_dim, bias=False)
-        self.down_proj = nn.Linear(hidden_dim, dim, bias=False)
+        self.gate_proj = _projection(f"{path}.gate_proj", dim, hidden_dim, quant)
+        self.up_proj = _projection(f"{path}.up_proj", dim, hidden_dim, quant)
+        self.down_proj = _projection(f"{path}.down_proj", hidden_dim, dim, quant)
 
     def __call__(self, x: mx.array) -> mx.array:
         return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, args: ModelArgs) -> None:
+    def __init__(
+        self,
+        args: ModelArgs,
+        quant: AffineQuant | None = None,
+        path: str = "",
+    ) -> None:
         super().__init__()
-        self.self_attn = Attention(args)
-        self.mlp = MLP(args.hidden_size, args.intermediate_size)
+        self.self_attn = Attention(args, quant, f"{path}.self_attn")
+        self.mlp = MLP(args.hidden_size, args.intermediate_size, quant, f"{path}.mlp")
         self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
@@ -100,10 +176,16 @@ class TransformerBlock(nn.Module):
 
 
 class Qwen3Model(nn.Module):
-    def __init__(self, args: ModelArgs) -> None:
+    def __init__(self, args: ModelArgs, quant: AffineQuant | None = None) -> None:
         super().__init__()
-        self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
-        self.layers = [TransformerBlock(args) for _ in range(args.num_hidden_layers)]
+        if quant is not None and "embed_tokens" in quant.paths:
+            self.embed_tokens = affine_shell_embedding(args.vocab_size, args.hidden_size, quant)
+        else:
+            self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
+        self.layers = [
+            TransformerBlock(args, quant, f"layers.{index}")
+            for index in range(args.num_hidden_layers)
+        ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
     def __call__(self, input_ids: mx.array, attention_mask: mx.array) -> mx.array:
@@ -171,7 +253,6 @@ def prepare_tokenizer(tokenizer: object) -> object:
 
 
 def drop_lm_head(weights: dict) -> dict:
-    """Return a new dict without keys that start with 'lm_head'."""
     return {key: value for key, value in weights.items() if not key.startswith("lm_head")}
 
 
@@ -186,13 +267,6 @@ class Qwen3Scheme:
         max_length: int,
         mx_module: object,
     ) -> Qwen3Embedder:
-        model = Qwen3Model(config.args)
-        if config.quant_bits is not None:
-            nn.quantize(
-                model,
-                bits=config.quant_bits,
-                group_size=config.quant_group_size,
-            )
         weights: dict = {}
         for path in sorted(Path(snapshot).glob("*.safetensors")):
             weights.update(mx_module.load(path))
@@ -201,7 +275,17 @@ class Qwen3Scheme:
             if key.startswith("model."):
                 key = key[len("model.") :]
             renamed[key] = value
-        model.load_weights(list(drop_lm_head(renamed).items()))
+        renamed = drop_lm_head(renamed)
+        if config.quant_bits is None:
+            quant = None
+        else:
+            quant = AffineQuant(
+                config.quant_bits,
+                config.quant_group_size,
+                quantized_paths(renamed),
+            )
+        model = Qwen3Model(config.args, quant)
+        model.load_weights(list(renamed.items()))
         from transformers import AutoTokenizer
 
         tokenizer = prepare_tokenizer(AutoTokenizer.from_pretrained(str(snapshot)))
