@@ -10,7 +10,8 @@ def scheme_for(model_type: str, entries: Iterable[tuple[str, type]] | None = Non
     """Return entries[name]() when name == model_type. None reads the
     mlx_router.embedding_schemes entry-point group. Missing name raises SchemeMissing."""
     if entries is None:
-        entries = [(ep.name, ep.load) for ep in entry_points(group="mlx_router.embedding_schemes")]
+        group = entry_points(group="mlx_router.embedding_schemes")
+        entries = [(ep.name, ep.load()) for ep in group]
     for name, constructor in entries:
         if name == model_type:
             return constructor()
