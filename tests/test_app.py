@@ -378,7 +378,9 @@ def test_later_group_expires_with_408_and_is_not_queued():
     server.join(timeout=3)
     assert result["response"].status_code == 408
     assert result["response"].json()["error"]["code"] == "timeout"
-    assert [job.texts for job in queue.pop_batch(time.monotonic())] == [("blk",)]
+    queued = [job.texts for job, _tokens in queue._waiting]
+    assert queued == [("blk",)]
+    assert ("cd",) not in queued
 
 
 def test_later_group_shutdown_is_503():
