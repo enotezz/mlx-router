@@ -293,6 +293,18 @@ def test_empty_and_too_long_are_400():
     assert queue.pop_batch(now=0) == []
 
 
+def test_text_between_batch_and_input_caps_is_context_length_exceeded():
+    queue = BatchQueue(ttl_seconds=30, max_input_tokens=8, batch_max_tokens=1)
+    response = _client(queue).post(
+        "/v1/embeddings",
+        json={"model": MODEL, "input": "abcdefgh"},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "context_length_exceeded"
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert queue.pop_batch(now=0) == []
+
+
 def test_later_group_waits_for_a_slot_and_returns_every_vector():
     queue = BatchQueue(ttl_seconds=5, max_requests=1, batch_max_tokens=1)
     client = _client(queue)

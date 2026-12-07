@@ -88,6 +88,13 @@ def create_app(model_id: str, queue: BatchQueue) -> Starlette:
                 return _error("request expired", "server_error", "timeout", 408)
             except ShuttingDown:
                 return _error("shutting down", "server_error", "shutting_down", 503)
+            except InputTooLong:
+                return _error(
+                    "context length exceeded",
+                    "invalid_request_error",
+                    "context_length_exceeded",
+                    400,
+                )
             try:
                 vectors.extend(await asyncio.wrap_future(job.future))
             except RequestExpired:
