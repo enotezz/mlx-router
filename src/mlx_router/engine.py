@@ -18,9 +18,7 @@ class Embedder:
         self._mx = mx_module
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        outputs = self._mlx.generate(
-            self._model, self._tokenizer, texts, max_length=2048
-        )
+        outputs = self._mlx.generate(self._model, self._tokenizer, texts, max_length=2048)
         rows = outputs.text_embeds.tolist()
         if len(rows) != len(texts):
             raise RuntimeError(f"expected {len(texts)} embeddings, got {len(rows)}")
