@@ -143,6 +143,39 @@ def test_overlong_tokenizer_text_skips_the_forward():
     assert embedder.calls == [["ab"]]
 
 
+def test_tokenizer_error_fails_only_that_job():
+    queue = BatchQueue(ttl_seconds=30, batch_max_tokens=100)
+    now = time.monotonic()
+    good = queue.try_submit(["ab"], now=now)
+    bad = queue.try_submit(["bad"], now=now)
+
+    class _Count:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def count_tokens(self, text: str) -> int:
+            if text == "bad":
+                raise RuntimeError("tokenize")
+            return 1
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            self.calls.append(list(texts))
+            return [[0.5]] * len(texts)
+
+        max_length = 2048
+
+    embedder = _Count()
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop))
+    thread.start()
+    assert good.future.result(timeout=2) == [[0.5]]
+    assert str(bad.future.exception(timeout=1)) == "tokenize"
+    stop.set()
+    thread.join(timeout=2)
+    assert embedder.calls == [["ab"]]
+    assert not thread.is_alive()
+
+
 def test_worker_continues_after_pop_batch_raises():
     queue = BatchQueue(ttl_seconds=30)
     real_pop = queue.pop_batch

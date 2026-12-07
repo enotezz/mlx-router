@@ -63,10 +63,15 @@ def run_worker(
             pending = [job for job in batch if not job.future.done()]
             accepted: list[Job] = []
             for job in pending:
-                if any(
-                    embedder.count_tokens(text) > embedder.max_length
-                    for text in job.texts
-                ):
+                try:
+                    over = any(
+                        embedder.count_tokens(text) > embedder.max_length
+                        for text in job.texts
+                    )
+                except Exception as exc:
+                    _fail(job, exc)
+                    continue
+                if over:
                     _fail(job, InputTooLong())
                 else:
                     accepted.append(job)
