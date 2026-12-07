@@ -6,6 +6,12 @@ Embeddings are available. Completions are the next mode.
 
 ## Run
 
+`mlx-router` is on `PATH` only after install. That install is also what [Develop](#develop) uses:
+
+```bash
+pip install -e ".[dev]"
+```
+
 ```bash
 mlx-router --mode embeddings \
   --model mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ \
@@ -14,7 +20,7 @@ mlx-router --mode embeddings \
   --port 8081
 ```
 
-The process binds to `127.0.0.1`. Weights come from the Hugging Face cache (`--cache-dir`, default `~/.cache/huggingface`). A second process exits instead of loading another snapshot.
+The process binds to `127.0.0.1`. `--cache-dir` defaults to `~/.cache/huggingface`, which is this process's cache root: repos are stored directly under that directory, not under `~/.cache/huggingface/hub`. Reusing an existing hub cache means `--cache-dir ~/.cache/huggingface/hub`. A second process exits instead of loading another snapshot.
 
 ## API
 
@@ -45,7 +51,7 @@ LMSTUDIO_URL=http://127.0.0.1:8081/v1
 
 ## Develop
 
-Dev tools install with `pip install -e ".[dev]"`.
+Install is the command in [Run](#run).
 
 `python -m pytest -m "not smoke"` runs the suite and prints branch coverage for `mlx_router`. `ruff check .` and `ruff format --check .` are the lint and format checks.
 
