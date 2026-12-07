@@ -68,5 +68,3 @@ The oracle extra is `pip install -e ".[dev,oracle]"` and it pulls GPL-3; the bas
 ## Next
 
 Completions are a second port: a token loop and a KV cache, selected by `model_type`, in the same one-process server.
-
-Embedding schemes are specified in [issue #1](https://github.com/enotezz/mlx-router/issues/1).
