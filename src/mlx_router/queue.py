@@ -49,6 +49,7 @@ class BatchQueue:
         self.batch_max_items = batch_max_items
         self._lock = threading.Lock()
         self._space = threading.Condition(self._lock)
+        self._work = threading.Event()
         self._waiting: deque[tuple[Job, int]] = deque()
         self._waiting_tokens = 0
         self._closed = False
@@ -99,6 +100,7 @@ class BatchQueue:
             job = Job(texts=checked, accepted_at=now, future=Future())
             self._waiting.append((job, job_tokens))
             self._waiting_tokens += job_tokens
+            self._work.set()
         return job
 
     def submit_waiting(self, texts: list[str], deadline: float) -> Job:
@@ -121,6 +123,7 @@ class BatchQueue:
                     )
                     self._waiting.append((job, job_tokens))
                     self._waiting_tokens += job_tokens
+                    self._work.set()
                     return job
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -176,6 +179,7 @@ class BatchQueue:
         waiting: list[Job] = []
         with self._lock:
             self._closed = True
+            self._work.set()
             self._space.notify_all()
             while self._waiting:
                 job, _tokens = self._waiting.popleft()
@@ -183,3 +187,16 @@ class BatchQueue:
             self._waiting_tokens = 0
         for job in waiting:
             self._complete(job, ShuttingDown())
+
+    def wait_for_work(self, stop: threading.Event, timeout: float) -> None:
+        if stop.is_set():
+            self._work.clear()
+            return
+        deadline = time.monotonic() + timeout
+        while not stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self._work.wait(min(remaining, 0.05)):
+                break
+        self._work.clear()

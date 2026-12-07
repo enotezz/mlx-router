@@ -262,6 +262,23 @@ def test_pop_batch_ignores_a_cancelled_expired_future():
     assert queue.pop_batch(now=5) == []
 
 
+def test_wait_for_work_returns_when_a_job_is_submitted():
+    queue = BatchQueue(ttl_seconds=30)
+    stop = threading.Event()
+    started = threading.Event()
+
+    def waiter() -> None:
+        started.set()
+        queue.wait_for_work(stop, timeout=5)
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    assert started.wait(timeout=1)
+    queue.try_submit(["ab"], now=0)
+    thread.join(timeout=1)
+    assert not thread.is_alive()
+
+
 def test_close_continues_when_set_exception_raises_invalid_state():
     queue = BatchQueue(ttl_seconds=30)
     first = queue.try_submit(["aa"], now=0)

@@ -57,7 +57,7 @@ def run_worker(
             except Exception:
                 continue
             if not batch:
-                stop.wait(window_seconds)
+                queue.wait_for_work(stop, window_seconds)
                 continue
             pending = [job for job in batch if not job.future.done()]
             if pending:
