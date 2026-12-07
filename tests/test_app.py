@@ -1,6 +1,7 @@
 import threading
 import time
 
+import pytest
 from starlette.testclient import TestClient
 
 from mlx_router.app import create_app
@@ -10,29 +11,26 @@ from mlx_router.worker import run_worker
 MODEL = "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
 
 
-class _EmbedWorker:
-    def __init__(self, queue: BatchQueue) -> None:
-        self.queue = queue
-        self.embedded: list[list[str]] = []
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
+class _RecordingEmbedder:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
 
-    def start(self) -> None:
-        self._thread.start()
+    def count_tokens(self, text: str) -> int:
+        return 1
 
-    def stop(self) -> None:
-        self._stop.set()
-        self._thread.join(timeout=2)
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        self.calls.append(list(texts))
+        return [[0.25, 0.5]] * len(texts)
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            batch = self.queue.pop_batch(time.monotonic())
-            if not batch:
-                time.sleep(0.005)
-                continue
-            for job in batch:
-                self.embedded.append(list(job.texts))
-                job.future.set_result([[0.25, 0.5]] * len(job.texts))
+    max_length = 2048
+
+
+def _start_worker(queue: BatchQueue):
+    embedder = _RecordingEmbedder()
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(queue, embedder, stop), daemon=True)
+    thread.start()
+    return embedder, stop, thread
 
 
 def _client(queue: BatchQueue) -> TestClient:
@@ -51,15 +49,15 @@ def test_models_lists_configured_model():
 
 def test_string_input_is_one_embedding():
     queue = BatchQueue(ttl_seconds=30)
-    worker = _EmbedWorker(queue)
-    worker.start()
+    embedder, stop, thread = _start_worker(queue)
     try:
         response = _client(queue).post(
             "/v1/embeddings",
             json={"model": MODEL, "input": "ab"},
         )
     finally:
-        worker.stop()
+        stop.set()
+        thread.join(timeout=2)
     assert response.status_code == 200
     body = response.json()
     assert body["object"] == "list"
@@ -69,7 +67,7 @@ def test_string_input_is_one_embedding():
     assert body["data"][0]["index"] == 0
     assert body["data"][0]["embedding"] == [0.25, 0.5]
     assert body["usage"] == {"prompt_tokens": 1, "total_tokens": 1}
-    assert worker.embedded == [["ab"]]
+    assert embedder.calls == [["ab"]]
 
 
 def test_token_id_input_is_rejected():
@@ -82,8 +80,7 @@ def test_token_id_input_is_rejected():
         return original(*args, **kwargs)
 
     queue.try_submit = spy  # type: ignore[method-assign]
-    worker = _EmbedWorker(queue)
-    worker.start()
+    embedder, stop, thread = _start_worker(queue)
     try:
         response = _client(queue).post(
             "/v1/embeddings",
@@ -91,19 +88,19 @@ def test_token_id_input_is_rejected():
         )
         time.sleep(0.02)
     finally:
-        worker.stop()
+        stop.set()
+        thread.join(timeout=2)
     assert response.status_code == 400
     body = response.json()
     assert body["error"]["type"] == "invalid_request_error"
     assert body["error"]["code"] == "invalid_input"
-    assert worker.embedded == []
+    assert embedder.calls == []
     assert calls == []
 
 
 def test_wrong_model_id():
     queue = BatchQueue(ttl_seconds=30)
-    worker = _EmbedWorker(queue)
-    worker.start()
+    embedder, stop, thread = _start_worker(queue)
     try:
         response = _client(queue).post(
             "/v1/embeddings",
@@ -111,31 +108,32 @@ def test_wrong_model_id():
         )
         time.sleep(0.02)
     finally:
-        worker.stop()
+        stop.set()
+        thread.join(timeout=2)
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "model_not_found"
     assert response.json()["error"]["type"] == "invalid_request_error"
-    assert worker.embedded == []
+    assert embedder.calls == []
 
 
 def test_list_input_preserves_order_and_index():
     queue = BatchQueue(ttl_seconds=30)
-    worker = _EmbedWorker(queue)
-    worker.start()
+    embedder, stop, thread = _start_worker(queue)
     try:
         response = _client(queue).post(
             "/v1/embeddings",
             json={"model": MODEL, "input": ["aa", "bbb"]},
         )
     finally:
-        worker.stop()
+        stop.set()
+        thread.join(timeout=2)
     assert response.status_code == 200
     body = response.json()
     assert [item["index"] for item in body["data"]] == [0, 1]
     assert [item["embedding"] for item in body["data"]] == [[0.25, 0.5], [0.25, 0.5]]
     estimated = estimate_tokens("aa") + estimate_tokens("bbb")
     assert body["usage"] == {"prompt_tokens": estimated, "total_tokens": estimated}
-    assert worker.embedded == [["aa", "bbb"]]
+    assert embedder.calls == [["aa", "bbb"]]
 
 
 def test_busy_is_openai_429():
@@ -287,8 +285,7 @@ def test_split_rejected_when_queue_is_full_leaves_queue_unchanged():
 
 def test_input_list_over_batch_cap_is_split_in_order():
     queue = BatchQueue(ttl_seconds=30, batch_max_tokens=4)
-    worker = _EmbedWorker(queue)
-    worker.start()
+    embedder, stop, thread = _start_worker(queue)
     texts = ["ab", "cd", "ef", "gh", "ij"]
     try:
         response = _client(queue).post(
@@ -296,15 +293,31 @@ def test_input_list_over_batch_cap_is_split_in_order():
             json={"model": MODEL, "input": texts},
         )
     finally:
-        worker.stop()
+        stop.set()
+        thread.join(timeout=2)
     assert response.status_code == 200
     body = response.json()
     assert [item["index"] for item in body["data"]] == [0, 1, 2, 3, 4]
     assert [item["embedding"] for item in body["data"]] == [[0.25, 0.5]] * 5
-    flat = [text for job in worker.embedded for text in job]
-    assert flat == texts
-    assert all(sum(estimate_tokens(text) for text in job) <= 4 for job in worker.embedded)
+    assert embedder.calls == [["ab", "cd", "ef", "gh"], ["ij"]]
     assert queue.pop_batch(now=0) == []
+
+
+def test_item_cap_splits_three_texts_into_two_and_one():
+    queue = BatchQueue(ttl_seconds=30, batch_max_items=2, batch_max_tokens=100)
+    embedder, stop, thread = _start_worker(queue)
+    try:
+        response = _client(queue).post(
+            "/v1/embeddings",
+            json={"model": MODEL, "input": ["a", "b", "c"]},
+        )
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+    assert response.status_code == 200
+    assert embedder.calls == [["a", "b"], ["c"]]
+    indexes = [item["index"] for item in response.json()["data"]]
+    assert indexes == [0, 1, 2]
 
 
 def test_tokenizer_long_text_is_400_and_not_embedded():
@@ -426,8 +439,8 @@ def test_later_group_waits_for_a_slot_and_returns_every_vector():
     assert [item["index"] for item in response.json()["data"]] == [0, 1]
 
 
-def test_later_group_expires_with_408_and_is_not_queued():
-    queue = BatchQueue(ttl_seconds=0.4, max_requests=1, batch_max_tokens=1)
+def test_later_group_expires_with_408_and_is_not_queued(monkeypatch: pytest.MonkeyPatch):
+    queue = BatchQueue(ttl_seconds=30, max_requests=1, batch_max_tokens=1)
     client = _client(queue)
     result: dict = {}
 
@@ -445,6 +458,8 @@ def test_later_group_expires_with_408_and_is_not_queued():
             time.sleep(0.005)
         first = queue.pop_batch(time.monotonic())
         queue.try_submit(["blk"], time.monotonic())
+        frozen = first[0].accepted_at + queue.ttl_seconds + 1
+        monkeypatch.setattr("mlx_router.queue.time.monotonic", lambda: frozen)
         first[0].future.set_result([[0.25, 0.5]])
 
     poster = threading.Thread(target=post)
@@ -463,6 +478,14 @@ def test_later_group_expires_with_408_and_is_not_queued():
 def test_later_group_shutdown_is_503():
     queue = BatchQueue(ttl_seconds=5, max_requests=1, batch_max_tokens=1)
     client = _client(queue)
+    entered = threading.Event()
+    real_wait = queue._space.wait
+
+    def wait(timeout=None):
+        entered.set()
+        return real_wait(timeout)
+
+    queue._space.wait = wait
     result: dict = {}
 
     def post() -> None:
@@ -480,7 +503,7 @@ def test_later_group_shutdown_is_503():
         first = queue.pop_batch(time.monotonic())
         queue.try_submit(["blk"], time.monotonic())
         first[0].future.set_result([[0.25, 0.5]])
-        time.sleep(0.05)
+        assert entered.wait(timeout=2)
         queue.close()
 
     poster = threading.Thread(target=post)

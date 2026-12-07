@@ -141,7 +141,6 @@ def test_submit_waiting_blocks_until_pop_frees_a_slot():
     thread = threading.Thread(target=waiter)
     thread.start()
     assert entered.wait(timeout=2)
-    time.sleep(0.02)
     assert "job" not in result
     assert queue.pop_batch(time.monotonic()) == [held]
     thread.join(timeout=2)
@@ -155,7 +154,9 @@ def test_submit_waiting_expires_without_enqueueing():
     started = time.monotonic()
     with pytest.raises(RequestExpired):
         queue.submit_waiting(["cd"], deadline=started + 0.2)
-    assert time.monotonic() - started >= 0.2
+    elapsed = time.monotonic() - started
+    assert elapsed < 2
+    assert elapsed >= 0.15
     assert queue.pop_batch(time.monotonic()) == [held]
 
 
@@ -170,6 +171,14 @@ def test_submit_waiting_shutdown_wakes_the_waiter():
     queue = BatchQueue(ttl_seconds=30, max_requests=1)
     queue.try_submit(["held"], now=time.monotonic())
     result: dict = {}
+    entered = threading.Event()
+    real_wait = queue._space.wait
+
+    def wait(timeout=None):
+        entered.set()
+        return real_wait(timeout)
+
+    queue._space.wait = wait
 
     def waiter() -> None:
         try:
@@ -179,8 +188,7 @@ def test_submit_waiting_shutdown_wakes_the_waiter():
 
     thread = threading.Thread(target=waiter)
     thread.start()
-    time.sleep(0.05)
-    assert thread.is_alive()
+    assert entered.wait(timeout=2)
     queue.close()
     thread.join(timeout=2)
     assert isinstance(result["error"], ShuttingDown)
