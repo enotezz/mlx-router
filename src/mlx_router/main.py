@@ -94,9 +94,12 @@ def serve(config: Config, deps: Deps) -> int:
                 _clear_mx(deps.mx_module)
                 print(str(exc), file=sys.stderr)
                 return 4
-        except Exception:
+        except Exception as exc:
             _clear_mx(deps.mx_module)
-            print("mlx-router failed to load model", file=sys.stderr)
+            print(
+                f"mlx-router failed to load model: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
             return 4
         queue: BatchQueue | None = None
         worker: threading.Thread | None = None

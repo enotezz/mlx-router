@@ -519,16 +519,17 @@ def test_force_exit_does_not_unload_a_live_worker(tmp_path, monkeypatch):
         release.set()
 
 
-def _assert_load_failure(tmp_path: Path, monkeypatch, capsys, deps: Deps) -> None:
+def _assert_load_failure(tmp_path: Path, monkeypatch, capsys, deps: Deps):
     _home(monkeypatch, tmp_path)
     assert serve(_config(tmp_path), deps) == 4
     captured = capsys.readouterr()
-    assert captured.err == "mlx-router failed to load model\n"
+    assert captured.err.startswith("mlx-router failed to load model: ")
     assert "Traceback" not in captured.err
     assert "Traceback" not in captured.out
     lock_path = tmp_path / ".local" / "state" / "mlx-router" / "instance.lock"
     again = acquire_instance_lock(lock_path)
     again.close()
+    return captured
 
 
 def test_download_failure_returns_4(tmp_path, monkeypatch, capsys):
@@ -545,7 +546,8 @@ def test_download_failure_returns_4(tmp_path, monkeypatch, capsys):
             cleared["n"] += 1
 
     deps = Deps(download, _Mx(), serve_http)
-    _assert_load_failure(tmp_path, monkeypatch, capsys, deps)
+    captured = _assert_load_failure(tmp_path, monkeypatch, capsys, deps)
+    assert "RuntimeError: network down" in captured.err
     assert cleared["n"] == 1
 
 
@@ -566,7 +568,9 @@ def test_load_failure_returns_4(tmp_path, monkeypatch, capsys):
         raise AssertionError("serve")
 
     deps = Deps(_snapshot_download(), _Mx(), serve_http)
-    _assert_load_failure(tmp_path, monkeypatch, capsys, deps)
+    captured = _assert_load_failure(tmp_path, monkeypatch, capsys, deps)
+    assert "FileNotFoundError" in captured.err
+    assert "config.json" in captured.err
     assert cleared["n"] == 1
 
 
