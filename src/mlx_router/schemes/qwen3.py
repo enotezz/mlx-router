@@ -176,7 +176,12 @@ class Qwen3Scheme:
         weights: dict = {}
         for path in sorted(Path(snapshot).glob("*.safetensors")):
             weights.update(mx_module.load(path))
-        model.load_weights(list(drop_lm_head(weights).items()))
+        renamed: dict = {}
+        for key, value in weights.items():
+            if key.startswith("model."):
+                key = key[len("model.") :]
+            renamed[key] = value
+        model.load_weights(list(drop_lm_head(renamed).items()))
         from transformers import AutoTokenizer
 
         tokenizer = prepare_tokenizer(AutoTokenizer.from_pretrained(str(snapshot)))

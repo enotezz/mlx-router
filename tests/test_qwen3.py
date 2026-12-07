@@ -209,6 +209,47 @@ def test_load_quantizes_before_load_weights(tmp_path, monkeypatch):
     assert order[1] == "load_weights"
 
 
+def test_load_strips_model_prefix(tmp_path, monkeypatch):
+    import mlx.core as mx
+    import mlx.nn as nn
+    import mlx.utils as mx_utils
+
+    from mlx_router.schemes.config import ModelConfig
+    from mlx_router.schemes.qwen3 import Qwen3Scheme
+
+    source = Qwen3Model(_small_args())
+    nn.quantize(source, bits=4, group_size=32)
+    saved = dict(mx_utils.tree_flatten(source.parameters()))
+    weights = {f"model.{key}": value for key, value in saved.items()}
+    weights["lm_head.weight"] = mx.zeros((32, 32))
+    weights["model.lm_head.weight"] = mx.zeros((32, 32))
+    snapshot = _save_snapshot(tmp_path, weights)
+
+    class _Tokenizer:
+        pad_token_id = 0
+        padding_side = "left"
+
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: _Tokenizer(),
+    )
+    config = ModelConfig(
+        model_type="qwen3",
+        args=_small_args(),
+        quant_bits=4,
+        quant_group_size=32,
+        use_sliding_window=False,
+    )
+    embedder = Qwen3Scheme().load(snapshot, config, max_length=64, mx_module=mx)
+    loaded = dict(mx_utils.tree_flatten(embedder._model.parameters()))
+    names = list(loaded)
+    assert "embed_tokens.weight" in names
+    assert "embed_tokens.scales" in names
+    assert "embed_tokens.biases" in names
+    assert not any(name.startswith("lm_head") or name.startswith("model.") for name in names)
+    assert mx.array_equal(loaded["embed_tokens.weight"], saved["embed_tokens.weight"]).item()
+
+
 def test_close_drops_the_module_and_clears_cache(monkeypatch):
     calls = []
 
