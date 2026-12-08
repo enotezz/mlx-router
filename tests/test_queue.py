@@ -87,6 +87,15 @@ def test_same_bucket_rows_from_two_requests_share_a_forward():
     assert queue.pop_batch(now=1) == [older, newer]
 
 
+def test_new_edges_split_the_old_512_bucket():
+    queue = BatchQueue(ttl_seconds=30, max_input_tokens=2048)
+    short = queue.try_submit(PreparedInput(ids=(1,) * 280), now=0)
+    mid = queue.try_submit(PreparedInput(ids=(1,) * 300), now=0)
+    wide = queue.try_submit(PreparedInput(ids=(1,) * 400), now=0)
+    assert queue.pop_batch(now=0) == [short, mid]
+    assert queue.pop_batch(now=0) == [wide]
+
+
 def test_forward_stops_at_16_rows_and_4096_positions():
     wide = BatchQueue(ttl_seconds=30, bucket=lambda _length: 512)
     rows = [wide.try_submit(PreparedInput(ids=(1,)), now=0) for _ in range(9)]
