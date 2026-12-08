@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import threading
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import mlx_router.main as main_mod
@@ -67,6 +68,22 @@ def test_sample_fields_accept_the_alternate_time_keys():
     row = sample_fields(sample, 42)
     assert row["process_cpu_ms_per_s"] == 5
     assert row["process_gpu_ms_per_s"] == 7
+
+
+def test_sample_fields_serializes_a_plist_date():
+    # powermetrics plist dates come back as naive datetimes. XML drops microseconds.
+    parsed = plistlib.loads(
+        plistlib.dumps({"timestamp": datetime(2026, 12, 8, 10, 11, 12, tzinfo=UTC)})
+    )
+    row = sample_fields(parsed, 42)
+    assert row["timestamp"] == "2026-12-08T10:11:12.000Z"
+    json.dumps(row)
+
+
+def test_sample_fields_converts_an_aware_timestamp_to_utc():
+    stamp = datetime(2026, 12, 8, 12, 11, 12, 345000, tzinfo=timezone(timedelta(hours=2)))
+    row = sample_fields({"timestamp": stamp}, 42)
+    assert row["timestamp"] == "2026-12-08T10:11:12.345Z"
 
 
 def test_powermetrics_argv_is_fixed():
@@ -403,12 +420,15 @@ def test_launch_powermetrics_pipes_powermetrics_stdout(tmp_path, monkeypatch):
     def popen(argv, **kwargs):
         captured["argv"] = list(argv)
         captured["stdout"] = kwargs["stdout"]
+        captured["stderr"] = kwargs.get("stderr")
         return process
 
     monkeypatch.setattr("mlx_router.resources.subprocess.Popen", popen)
     assert launch_powermetrics() is process
     assert captured["argv"] == powermetrics_argv()
     assert captured["stdout"] == subprocess.PIPE
+    # proc_pidpath failures and "Second underflow occured." are powermetrics stderr.
+    assert captured["stderr"] == subprocess.DEVNULL
 
 
 def test_sudo_failure_is_reported(monkeypatch, capsys):

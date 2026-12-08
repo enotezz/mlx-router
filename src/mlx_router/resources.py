@@ -13,6 +13,7 @@ import threading
 import time
 import xml.parsers.expat
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from mlx_router.analytics import append_jsonl, package_dir, utc_now
@@ -37,6 +38,17 @@ def _first(*values: object) -> object:
     return None
 
 
+def _json_timestamp(value: object) -> object:
+    # plistlib turns a powermetrics <date> into a naive datetime.
+    if not isinstance(value, datetime):
+        return value
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    else:
+        value = value.astimezone(UTC)
+    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def sample_fields(sample: dict, pid: int) -> dict:
     processor = _field(sample, "processor")
     gpu = _field(sample, "gpu")
@@ -46,7 +58,7 @@ def sample_fields(sample: dict, pid: int) -> dict:
             task = candidate
     return {
         "elapsed_ns": sample.get("elapsed_ns"),
-        "timestamp": sample.get("timestamp"),
+        "timestamp": _json_timestamp(sample.get("timestamp")),
         "cpu_energy_mj": _field(processor, "cpu_energy"),
         "gpu_energy_mj": _field(processor, "gpu_energy"),
         "combined_power_mw": _field(processor, "combined_power"),
@@ -82,7 +94,12 @@ def launch_powermetrics() -> subprocess.Popen | None:
     """Start powermetrics with its plist on a pipe; the supervisor reads that stream."""
     try:
         process = subprocess.Popen(
-            powermetrics_argv(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
+            powermetrics_argv(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            # Dead tasks print "proc_pidpath <pid> failed(0)" and
+            # "Second underflow occured." on every sample.
+            stderr=subprocess.DEVNULL,
         )
     except OSError as exc:
         print(f"resource sampling did not start: {exc}", file=sys.stderr)
