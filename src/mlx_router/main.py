@@ -77,8 +77,7 @@ _METAL_PROBES = ("get_active_memory", "get_cache_memory", "get_peak_memory")
 
 
 def _metal_sampler(mx_module: object, path: Path, model: str) -> MetalSampler | None:
-    metal = getattr(mx_module, "metal", None)
-    probes = [getattr(metal, name, None) for name in _METAL_PROBES]
+    probes = [getattr(mx_module, name, None) for name in _METAL_PROBES]
     if any(probe is None for probe in probes):
         return None
     return MetalSampler.start(path, model, lambda: tuple(probe() for probe in probes))

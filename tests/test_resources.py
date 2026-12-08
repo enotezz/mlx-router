@@ -424,18 +424,7 @@ def test_sudo_failure_is_reported(monkeypatch, capsys):
     assert "resource sampling did not start" in capsys.readouterr().err
 
 
-class _Metal:
-    def get_active_memory(self) -> int:
-        return 1
-
-    def get_cache_memory(self) -> int:
-        return 2
-
-    def get_peak_memory(self) -> int:
-        return 3
-
-
-def _mx(metal: object = _Metal()):
+def _mx(*, probes: bool = True):
     class _Mx:
         def set_memory_limit(self, _nbytes: int) -> None:
             return None
@@ -446,7 +435,17 @@ def _mx(metal: object = _Metal()):
         def clear_cache(self) -> None:
             return None
 
-    _Mx.metal = metal
+        def get_active_memory(self) -> int:
+            return 1
+
+        def get_cache_memory(self) -> int:
+            return 2
+
+        def get_peak_memory(self) -> int:
+            return 3
+
+    if not probes:
+        del _Mx.get_active_memory, _Mx.get_cache_memory, _Mx.get_peak_memory
     return _Mx()
 
 
@@ -544,7 +543,7 @@ def test_serve_passes_the_normalized_project_to_the_app(tmp_path, monkeypatch):
     monkeypatch.setattr(main_mod, "create_app", capture_app)
     monkeypatch.setattr("mlx_router.resources.subprocess.Popen", lambda _argv, **_kwargs: object())
     monkeypatch.setattr(main_mod, "load_embedder", lambda *_a, **_k: _Embedder([]))
-    deps = Deps(_snapshot_download(), _mx(metal=object()), lambda _app, _host, _port: None)
+    deps = Deps(_snapshot_download(), _mx(probes=False), lambda _app, _host, _port: None)
     config = Config(
         model=MODEL,
         max_memory_gb=4,
@@ -574,7 +573,7 @@ def test_serve_without_metal_probes_starts_only_the_sidecar(tmp_path, monkeypatc
     monkeypatch.setattr(MetalSampler, "start", metal)
     monkeypatch.setattr(MetalSampler, "start", metal)
     monkeypatch.setattr(main_mod, "load_embedder", lambda *_a, **_k: _Embedder([]))
-    deps = Deps(_snapshot_download(), _mx(metal=object()), lambda _app, _host, _port: None)
+    deps = Deps(_snapshot_download(), _mx(probes=False), lambda _app, _host, _port: None)
     assert serve(_config(tmp_path, project), deps) == 0
     assert started == []
 
