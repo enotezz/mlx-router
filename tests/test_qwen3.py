@@ -78,6 +78,22 @@ def test_bucket_length_rounds_up_and_stops_at_max_length():
     assert bucket_length(300, 300) == 300
 
 
+def test_bucket_edges_follow_the_32_and_64_steps():
+    from mlx_router.buckets import _BUCKET_EDGES
+
+    edges = _BUCKET_EDGES
+    assert edges[:2] == (32, 64)
+    assert 96 not in edges
+    assert 672 not in edges
+    fine = [edge for edge in edges if 128 <= edge <= 640]
+    wide = [edge for edge in edges if 704 <= edge <= 2048]
+    assert fine[0] == 128 and fine[-1] == 640
+    assert all(fine[index + 1] - fine[index] == 32 for index in range(len(fine) - 1))
+    assert wide[0] == 704 and wide[-1] == 2048
+    assert all(wide[index + 1] - wide[index] == 64 for index in range(len(wide) - 1))
+    assert edges == (32, 64, *fine, *wide)
+
+
 def test_embed_right_pads_to_the_bucket():
     import mlx.core as mx
 

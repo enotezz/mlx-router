@@ -1,46 +1,13 @@
-_BUCKET_EDGES = (
-    32,
-    64,
-    128,
-    160,
-    192,
-    224,
-    256,
-    288,
-    320,
-    352,
-    384,
-    416,
-    448,
-    480,
-    512,
-    544,
-    576,
-    608,
-    640,
-    704,
-    768,
-    832,
-    896,
-    960,
-    1024,
-    1088,
-    1152,
-    1216,
-    1280,
-    1344,
-    1408,
-    1472,
-    1536,
-    1600,
-    1664,
-    1728,
-    1792,
-    1856,
-    1920,
-    1984,
-    2048,
-)
+def _bucket_edges() -> tuple[int, ...]:
+    # 32 and 64, then a step of 32 through 640 and a step of 64 through 2048.
+    # 96 and 672 are outside those runs.
+    edges = [32, 64]
+    edges.extend(range(128, 641, 32))
+    edges.extend(range(704, 2049, 64))
+    return tuple(edges)
+
+
+_BUCKET_EDGES = _bucket_edges()
 
 
 def bucket_length(length: int, max_length: int) -> int:
