@@ -46,7 +46,7 @@ def test_qwen3_matches_mlx_embeddings_on_the_dwq_snapshot():
     embedder._model.set_dtype(mx.float32)
     model.set_dtype(mx.float32)
     mx.eval(embedder._model.parameters(), model.parameters())
-    embedder._forward = mx.compile(lambda ids, mask: embedder._model(ids, mask))
+    embedder._forward = mx.compile(lambda ids: embedder._model(ids))
 
     def scheme_vectors(texts: list[str]) -> list[list[float]]:
         return embedder.embed(embedder.tokenize(texts))

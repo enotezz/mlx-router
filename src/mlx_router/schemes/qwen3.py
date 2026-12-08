@@ -75,16 +75,6 @@ def _projection(
     return nn.Linear(input_dims, output_dims, bias=False)
 
 
-def _score_mask(attention_mask: mx.array) -> mx.array:
-    """Causal mask with pad keys removed. Shape (batch, 1, query, key)."""
-    length = attention_mask.shape[1]
-    query = mx.arange(length)[:, None]
-    key = mx.arange(length)[None, :]
-    causal = query >= key
-    real_keys = attention_mask.astype(mx.bool_)[:, None, None, :]
-    return causal[None, None] & real_keys
-
-
 class Attention(nn.Module):
     def __init__(
         self,
@@ -106,7 +96,7 @@ class Attention(nn.Module):
         self.k_norm = nn.RMSNorm(head_dim, eps=args.rms_norm_eps)
         self.rope = nn.RoPE(head_dim, traditional=False, base=args.rope_theta)
 
-    def __call__(self, x: mx.array, mask: mx.array) -> mx.array:
+    def __call__(self, x: mx.array) -> mx.array:
         batch, length, _ = x.shape
         queries = self.q_proj(x)
         keys = self.k_proj(x)
@@ -119,7 +109,7 @@ class Attention(nn.Module):
         queries = self.rope(queries)
         keys = self.rope(keys)
         output = mx.fast.scaled_dot_product_attention(
-            queries, keys, values, scale=self.scale, mask=mask
+            queries, keys, values, scale=self.scale, mask="causal"
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         return self.o_proj(output)
@@ -155,8 +145,8 @@ class TransformerBlock(nn.Module):
         self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
-    def __call__(self, x: mx.array, mask: mx.array) -> mx.array:
-        hidden = x + self.self_attn(self.input_layernorm(x), mask)
+    def __call__(self, x: mx.array) -> mx.array:
+        hidden = x + self.self_attn(self.input_layernorm(x))
         return hidden + self.mlp(self.post_attention_layernorm(hidden))
 
 
@@ -173,12 +163,11 @@ class Qwen3Model(nn.Module):
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
-    def __call__(self, input_ids: mx.array, attention_mask: mx.array) -> mx.array:
+    def __call__(self, input_ids: mx.array) -> mx.array:
         """Hidden states, shape (batch, sequence, hidden_size). No lm_head."""
         hidden = self.embed_tokens(input_ids)
-        mask = _score_mask(attention_mask)
         for layer in self.layers:
-            hidden = layer(hidden, mask)
+            hidden = layer(hidden)
         return self.norm(hidden)
 
 
@@ -217,7 +206,7 @@ class Qwen3Embedder:
         padded_length = bucket_length(max(len(row) for row in batch), self.max_length)
         ids = [row + [pad_id] * (padded_length - len(row)) for row in batch]
         mask = [[1] * len(row) + [0] * (padded_length - len(row)) for row in batch]
-        hidden = self._forward(self._mx.array(ids), self._mx.array(mask))
+        hidden = self._forward(self._mx.array(ids))
         index = self._mx.array(mask).sum(axis=-1) - 1
         pooled = hidden[self._mx.arange(len(batch)), index]
         norm = self._mx.sqrt(self._mx.sum(pooled * pooled, axis=-1, keepdims=True))
@@ -285,5 +274,5 @@ class Qwen3Scheme:
             vocab_size=config.args.vocab_size,
         )
         mx_module.eval(model.parameters())
-        embedder._forward = mx_module.compile(lambda ids, mask: model(ids, mask))
+        embedder._forward = mx_module.compile(lambda ids: model(ids))
         return embedder

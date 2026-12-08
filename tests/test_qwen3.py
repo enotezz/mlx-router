@@ -70,9 +70,8 @@ def test_embed_right_pads_to_the_bucket():
     import mlx.core as mx
 
     class _Spy:
-        def __call__(self, ids, mask):
+        def __call__(self, ids):
             self.ids = ids
-            self.mask = mask
             batch, length = ids.shape
             return mx.zeros((batch, length, 4))
 
@@ -81,9 +80,26 @@ def test_embed_right_pads_to_the_bucket():
     row = list(range(1, 41))
     embedder.embed([row])
     assert tuple(spy.ids.shape) == (1, 64)
-    assert spy.mask.tolist() == [[1] * 40 + [0] * 24]
     assert spy.ids[0, :40].tolist() == row
     assert spy.ids[0, 40:].tolist() == [0] * 24
+
+
+def test_embed_right_pads_a_300_id_row_to_320():
+    import mlx.core as mx
+
+    class _Spy:
+        def __call__(self, ids):
+            self.ids = ids
+            batch, length = ids.shape
+            return mx.zeros((batch, length, 4))
+
+    spy = _Spy()
+    embedder = Qwen3Embedder(spy, _PadTokenizer(), mx, width=4, max_length=2048, vocab_size=128)
+    row = [1] * 300
+    embedder.embed([row])
+    assert tuple(spy.ids.shape) == (1, 320)
+    assert spy.ids[0, :300].tolist() == row
+    assert spy.ids[0, 300:].tolist() == [0] * 20
 
 
 def test_load_evaluates_parameters_before_compile(tmp_path, monkeypatch):
@@ -143,12 +159,11 @@ def test_compiled_bucket_matches_eager_forward():
     embedder = Qwen3Embedder(
         _Unused(), _PadTokenizer(), mx, width=32, max_length=64, vocab_size=128
     )
-    embedder._forward = mx.compile(lambda ids, mask: model(ids, mask))
+    embedder._forward = mx.compile(lambda ids: model(ids))
 
     def eager_vector(ids: list[int]) -> list[float]:
-        length = len(ids)
-        hidden = model(mx.array([ids]), mx.array([[1] * length]))
-        pooled = hidden[0, length - 1]
+        hidden = model(mx.array([ids]))
+        pooled = hidden[0, len(ids) - 1]
         pooled = pooled / mx.sqrt(mx.sum(pooled * pooled))
         mx.eval(pooled)
         return pooled.tolist()
@@ -204,18 +219,45 @@ def test_right_pad_matches_the_unpadded_row():
     assert abs(_l2(long_alone) - 1) < 1e-4
 
 
-def test_score_mask_is_causal_and_drops_pad_keys():
+def test_right_pad_matches_across_the_new_buckets():
     import mlx.core as mx
 
-    from mlx_router.schemes.qwen3 import _score_mask
+    args = ModelArgs(
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        intermediate_size=64,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        vocab_size=32,
+        max_position_embeddings=512,
+    )
+    model = Qwen3Model(args)
 
-    score = _score_mask(mx.array([[1, 1, 0]]))
-    assert tuple(score.shape) == (1, 1, 3, 3)
-    assert score[0, 0].tolist() == [
-        [True, False, False],
-        [True, True, False],
-        [True, True, False],
-    ]
+    def unpadded(ids: list[int]) -> list[float]:
+        hidden = model(mx.array([ids]))
+        pooled = hidden[0, len(ids) - 1]
+        pooled = pooled / mx.sqrt(mx.sum(pooled * pooled))
+        mx.eval(pooled)
+        return pooled.tolist()
+
+    def check(rows: list[list[int]], tokenizer: object) -> None:
+        embedder = Qwen3Embedder(model, tokenizer, mx, width=32, max_length=512, vocab_size=32)
+        vectors = embedder.embed(rows)
+        for row, vector in zip(rows, vectors, strict=True):
+            assert _cosine(vector, unpadded(row)) >= 0.9999
+            assert abs(_l2(vector) - 1) < 1e-4
+
+    check([[1] * 300, [1] * 320], _PadTokenizer())
+    check([[1] * 449], _PadTokenizer())
+    check([[1] * 449, [1] * 500], _PadTokenizer())
+
+    class _PadSeven:
+        pad_token_id = 7
+
+    check([[1] * 40], _PadSeven())
 
 
 def _small_args() -> ModelArgs:
