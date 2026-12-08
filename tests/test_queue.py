@@ -89,7 +89,7 @@ def test_same_bucket_rows_from_two_requests_share_a_forward():
 
 def test_new_edges_split_the_old_512_bucket():
     queue = BatchQueue(ttl_seconds=30, max_input_tokens=2048)
-    short = queue.try_submit(PreparedInput(ids=(1,) * 280), now=0)
+    short = queue.try_submit(PreparedInput(ids=(1,) * 290), now=0)
     mid = queue.try_submit(PreparedInput(ids=(1,) * 300), now=0)
     wide = queue.try_submit(PreparedInput(ids=(1,) * 400), now=0)
     assert queue.pop_batch(now=0) == [short, mid]
@@ -98,8 +98,8 @@ def test_new_edges_split_the_old_512_bucket():
 
 def test_edges_past_512_share_a_bucket():
     queue = BatchQueue(ttl_seconds=30, max_input_tokens=2048)
-    low = queue.try_submit(PreparedInput(ids=(1,) * 520), now=0)
-    mid = queue.try_submit(PreparedInput(ids=(1,) * 560), now=0)
+    low = queue.try_submit(PreparedInput(ids=(1,) * 550), now=0)
+    mid = queue.try_submit(PreparedInput(ids=(1,) * 570), now=0)
     high = queue.try_submit(PreparedInput(ids=(1,) * 600), now=0)
     assert queue.pop_batch(now=0) == [low, mid]
     assert queue.pop_batch(now=0) == [high]
