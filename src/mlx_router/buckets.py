@@ -1,4 +1,4 @@
-_BUCKET_EDGES = (32, 64, 128, 256, 320, 384, 448, 512, 1024, 2048)
+_BUCKET_EDGES = (32, 64, 128, 256, 320, 384, 448, 512, 576, 640, 768, 896, 1024, 2048)
 
 
 def bucket_length(length: int, max_length: int) -> int:

@@ -62,6 +62,13 @@ def test_bucket_length_rounds_up_and_stops_at_max_length():
     assert bucket_length(385, 2048) == 448
     assert bucket_length(448, 2048) == 448
     assert bucket_length(449, 2048) == 512
+    assert bucket_length(512, 2048) == 512
+    assert bucket_length(513, 2048) == 576
+    assert bucket_length(576, 2048) == 576
+    assert bucket_length(577, 2048) == 640
+    assert bucket_length(641, 2048) == 768
+    assert bucket_length(769, 2048) == 896
+    assert bucket_length(897, 2048) == 1024
     assert bucket_length(257, 300) == 300
     assert bucket_length(300, 300) == 300
 

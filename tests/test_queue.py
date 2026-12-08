@@ -96,6 +96,15 @@ def test_new_edges_split_the_old_512_bucket():
     assert queue.pop_batch(now=0) == [wide]
 
 
+def test_edges_past_512_share_a_bucket():
+    queue = BatchQueue(ttl_seconds=30, max_input_tokens=2048)
+    low = queue.try_submit(PreparedInput(ids=(1,) * 520), now=0)
+    mid = queue.try_submit(PreparedInput(ids=(1,) * 560), now=0)
+    high = queue.try_submit(PreparedInput(ids=(1,) * 600), now=0)
+    assert queue.pop_batch(now=0) == [low, mid]
+    assert queue.pop_batch(now=0) == [high]
+
+
 def test_forward_stops_at_16_rows_and_4096_positions():
     wide = BatchQueue(ttl_seconds=30, bucket=lambda _length: 512)
     rows = [wide.try_submit(PreparedInput(ids=(1,)), now=0) for _ in range(9)]
