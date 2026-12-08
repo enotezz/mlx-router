@@ -16,8 +16,9 @@ from mlx_router.errors import InputTooLong
 from mlx_router.pack import align64, pack_rows
 from mlx_router.schemes.config import ModelArgs, ModelConfig
 
-# Packed median on 16 pairs of 100 and 900 ids was at most 95% of the unpacked median.
-PACK_ENABLED = True
+# 32 rows of 300 ids: packed median 5.665s, unpacked median 5.522s, ratio 1.026.
+# The spec gate is at most 0.95×, so packing stays off.
+PACK_ENABLED = False
 
 
 @dataclass(frozen=True)
