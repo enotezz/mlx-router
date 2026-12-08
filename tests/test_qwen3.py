@@ -264,6 +264,82 @@ def test_packed_segments_match_separate_rows_and_a_solo_row_stays_causal():
     assert _cosine(packed_solo, causal_solo) >= 0.9999
 
 
+def test_packed_batches_group_by_padded_width(monkeypatch):
+    import mlx.core as mx
+
+    from mlx_router.schemes import qwen3
+
+    monkeypatch.setattr(qwen3, "PACK_ENABLED", True)
+    args = ModelArgs(
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        intermediate_size=64,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        vocab_size=32,
+        max_position_embeddings=128,
+    )
+    model = Qwen3Model(args)
+    embedder = Qwen3Embedder(model, _PadTokenizer(), mx, width=32, max_length=128, vocab_size=32)
+    calls: list[tuple[tuple[int, ...], object]] = []
+
+    def spy(ids, ends=None):
+        calls.append((tuple(ids.shape), ends))
+        return model(ids, ends)
+
+    embedder._forward = spy
+    rows = [
+        [1] * 40,
+        [2] * 40,
+        [3] * 40,
+        [4] * 40,
+        [5] * 25,
+        [6] * 33,
+        [7] * 7,
+        [8] * 33,
+    ]
+    vectors = embedder.embed(rows)
+    assert calls == [
+        ((4, 64), None),
+        ((2, 64), [[25, 58], [7, 40]]),
+    ]
+    for row, vector in zip(rows[:4], vectors[:4], strict=True):
+        assert _cosine(vector, _causal_vector(model, row)) >= 0.9999
+    assert _cosine(vectors[4], _segment_vector(model, rows[4] + rows[5], [25, 58], 0)) >= 0.9999
+    assert _cosine(vectors[5], _segment_vector(model, rows[4] + rows[5], [25, 58], 1)) >= 0.9999
+    assert _cosine(vectors[6], _segment_vector(model, rows[6] + rows[7], [7, 40], 0)) >= 0.9999
+    assert _cosine(vectors[7], _segment_vector(model, rows[6] + rows[7], [7, 40], 1)) >= 0.9999
+
+    calls.clear()
+    paired = [[1] * 25, [2] * 33, [3] * 25, [4] * 33]
+    paired_vectors = embedder.embed(paired)
+    assert calls == [((2, 64), [25, 58])]
+    for left, right in ((0, 1), (2, 3)):
+        ids = paired[left] + paired[right]
+        assert _cosine(paired_vectors[left], _segment_vector(model, ids, [25, 58], 0)) >= 0.9999
+        assert _cosine(paired_vectors[right], _segment_vector(model, ids, [25, 58], 1)) >= 0.9999
+
+
+def _causal_vector(model, ids: list[int]) -> list[float]:
+    import mlx.core as mx
+
+    hidden = model(mx.array([ids]))
+    return _normalize_hidden(hidden, len(ids) - 1)
+
+
+def _segment_vector(model, ids: list[int], ends: list[int], segment: int) -> list[float]:
+    import mlx.core as mx
+
+    from mlx_router.pack import align64
+
+    padded = ids + [0] * (align64(len(ids), 128) - len(ids))
+    hidden = model(mx.array([padded]), ends=ends)
+    return _normalize_hidden(hidden, ends[segment] - 1)
+
+
 def _normalize_hidden(hidden, index: int) -> list[float]:
     import mlx.core as mx
 
