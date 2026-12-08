@@ -13,7 +13,11 @@ os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 
 from mlx_router.buckets import bucket_length
 from mlx_router.errors import InputTooLong
+from mlx_router.pack import align64, pack_rows
 from mlx_router.schemes.config import ModelArgs, ModelConfig
+
+# Set by the packed-vs-unpacked speed gate. Off unless packing is at least 5% faster.
+PACK_ENABLED = False
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,71 @@ def _projection(
     return nn.Linear(input_dims, output_dims, bias=False)
 
 
+# On MLX 0.32.5, quantized_matmul falls behind dequantize + matmul once the
+# contracted token count reaches this size, and from here the two match
+# exactly on the Qwen3 projection shapes. Below it, quantized_matmul is
+# faster and a few bf16 entries can disagree, so a short query stays there.
+# Checkpoint weights stay quantized either way.
+PREFILL_TOKEN_THRESHOLD = 1024
+
+
+def _matmul_rows(x: mx.array) -> int:
+    rows = 1
+    for dim in x.shape[:-1]:
+        rows *= int(dim)
+    return rows
+
+
+def dequantized_matmul(layer: nn.QuantizedLinear, x: mx.array) -> mx.array:
+    weight = mx.dequantize(
+        layer["weight"],
+        scales=layer["scales"],
+        biases=layer.get("biases"),
+        group_size=layer.group_size,
+        bits=layer.bits,
+        mode=layer.mode,
+    )
+    out = mx.matmul(x, weight.swapaxes(-1, -2))
+    if "bias" in layer:
+        out = out + layer["bias"]
+    return out
+
+
+def apply_linear(layer: nn.Linear | nn.QuantizedLinear, x: mx.array) -> mx.array:
+    if isinstance(layer, nn.QuantizedLinear) and _matmul_rows(x) >= PREFILL_TOKEN_THRESHOLD:
+        return dequantized_matmul(layer, x)
+    return layer(x)
+
+
+def _segment_rope(rope: nn.RoPE, states: mx.array, ends: list[int]) -> mx.array:
+    parts: list[mx.array] = []
+    start = 0
+    length = states.shape[2]
+    for end in ends:
+        parts.append(rope(states[:, :, start:end, :]))
+        start = end
+    if start < length:
+        parts.append(rope(states[:, :, start:, :]))
+    return mx.concatenate(parts, axis=2)
+
+
+def _block_causal_mask(length: int, ends: list[int]) -> mx.array:
+    parts: list[mx.array] = []
+    start = 0
+    for index, end in enumerate(ends):
+        parts.append(mx.full((end - start,), index, dtype=mx.int32))
+        start = end
+    if start < length:
+        parts.append(mx.full((length - start,), -1, dtype=mx.int32))
+    segment = mx.concatenate(parts)
+    query = mx.arange(length)
+    key = mx.arange(length)
+    same = segment[:, None] == segment[None, :]
+    active = segment[:, None] >= 0
+    causal = key[None, :] <= query[:, None]
+    return same & active & causal
+
+
 class Attention(nn.Module):
     def __init__(
         self,
@@ -96,23 +165,29 @@ class Attention(nn.Module):
         self.k_norm = nn.RMSNorm(head_dim, eps=args.rms_norm_eps)
         self.rope = nn.RoPE(head_dim, traditional=False, base=args.rope_theta)
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, ends: list[int] | None = None) -> mx.array:
         batch, length, _ = x.shape
-        queries = self.q_proj(x)
-        keys = self.k_proj(x)
-        values = self.v_proj(x)
+        queries = apply_linear(self.q_proj, x)
+        keys = apply_linear(self.k_proj, x)
+        values = apply_linear(self.v_proj, x)
         queries = self.q_norm(queries.reshape(batch, length, self.n_heads, -1)).transpose(
             0, 2, 1, 3
         )
         keys = self.k_norm(keys.reshape(batch, length, self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
         values = values.reshape(batch, length, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-        queries = self.rope(queries)
-        keys = self.rope(keys)
+        if ends is not None and len(ends) > 1:
+            queries = _segment_rope(self.rope, queries, ends)
+            keys = _segment_rope(self.rope, keys, ends)
+            mask: str | mx.array = _block_causal_mask(length, ends)
+        else:
+            queries = self.rope(queries)
+            keys = self.rope(keys)
+            mask = "causal"
         output = mx.fast.scaled_dot_product_attention(
-            queries, keys, values, scale=self.scale, mask="causal"
+            queries, keys, values, scale=self.scale, mask=mask
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        return self.o_proj(output)
+        return apply_linear(self.o_proj, output)
 
 
 class MLP(nn.Module):
@@ -129,7 +204,9 @@ class MLP(nn.Module):
         self.down_proj = _projection(f"{path}.down_proj", hidden_dim, dim, quant)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate = apply_linear(self.gate_proj, x)
+        up = apply_linear(self.up_proj, x)
+        return apply_linear(self.down_proj, nn.silu(gate) * up)
 
 
 class TransformerBlock(nn.Module):
@@ -145,8 +222,8 @@ class TransformerBlock(nn.Module):
         self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        hidden = x + self.self_attn(self.input_layernorm(x))
+    def __call__(self, x: mx.array, ends: list[int] | None = None) -> mx.array:
+        hidden = x + self.self_attn(self.input_layernorm(x), ends)
         return hidden + self.mlp(self.post_attention_layernorm(hidden))
 
 
@@ -163,11 +240,11 @@ class Qwen3Model(nn.Module):
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
-    def __call__(self, input_ids: mx.array) -> mx.array:
+    def __call__(self, input_ids: mx.array, ends: list[int] | None = None) -> mx.array:
         """Hidden states, shape (batch, sequence, hidden_size). No lm_head."""
         hidden = self.embed_tokens(input_ids)
         for layer in self.layers:
-            hidden = layer(hidden)
+            hidden = layer(hidden, ends)
         return self.norm(hidden)
 
 
@@ -202,6 +279,8 @@ class Qwen3Embedder:
     def embed(self, batch: list[list[int]]) -> list[list[float]]:
         if any(len(row) > self.max_length for row in batch):
             raise InputTooLong("input longer than max_length")
+        if PACK_ENABLED:
+            return self._embed_packed(batch)
         pad_id = self._tokenizer.pad_token_id
         padded_length = bucket_length(max(len(row) for row in batch), self.max_length)
         ids = [row + [pad_id] * (padded_length - len(row)) for row in batch]
@@ -213,6 +292,21 @@ class Qwen3Embedder:
         pooled = pooled / norm
         self._mx.eval(pooled)
         return pooled.tolist()
+
+    def _embed_packed(self, batch: list[list[int]]) -> list[list[float]]:
+        pad_id = self._tokenizer.pad_token_id
+        vectors: list[list[float]] = [[] for _ in batch]
+        for pack in pack_rows(batch, max_length=self.max_length):
+            width = align64(len(pack.ids), self.max_length)
+            ids = pack.ids + [pad_id] * (width - len(pack.ids))
+            hidden = self._forward(self._mx.array([ids]), pack.ends)
+            for source, end in zip(pack.sources, pack.ends, strict=True):
+                pooled = hidden[0, end - 1]
+                norm = self._mx.sqrt(self._mx.sum(pooled * pooled))
+                pooled = pooled / norm
+                self._mx.eval(pooled)
+                vectors[source] = pooled.tolist()
+        return vectors
 
     def close(self) -> None:
         self._model = None
@@ -274,5 +368,5 @@ class Qwen3Scheme:
             vocab_size=config.args.vocab_size,
         )
         mx_module.eval(model.parameters())
-        embedder._forward = mx_module.compile(lambda ids: model(ids))
+        embedder._forward = mx_module.compile(lambda ids, ends=None: model(ids, ends))
         return embedder

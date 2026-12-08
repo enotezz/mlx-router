@@ -226,6 +226,53 @@ def test_right_pad_matches_the_unpadded_row():
     assert abs(_l2(long_alone) - 1) < 1e-4
 
 
+def test_packed_segments_match_separate_rows_and_a_solo_row_stays_causal():
+    import mlx.core as mx
+
+    from mlx_router.pack import align64
+
+    args = ModelArgs(
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        intermediate_size=64,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        vocab_size=32,
+        max_position_embeddings=64,
+    )
+    model = Qwen3Model(args)
+    embedder = Qwen3Embedder(model, _PadTokenizer(), mx, width=32, max_length=64, vocab_size=128)
+    packed = [1, 2, 3, 4, 5, 6]
+    width = align64(len(packed), embedder.max_length)
+    padded = packed + [0] * (width - len(packed))
+    hidden = model(mx.array([padded]), ends=[3, 6])
+    left = _normalize_hidden(hidden, 2)
+    right = _normalize_hidden(hidden, 5)
+    assert _cosine(left, embedder.embed([[1, 2, 3]])[0]) >= 0.9999
+    assert _cosine(right, embedder.embed([[4, 5, 6]])[0]) >= 0.9999
+
+    solo = [1, 2, 3]
+    solo_width = align64(len(solo), embedder.max_length)
+    solo_padded = solo + [0] * (solo_width - len(solo))
+    solo_hidden = model(mx.array([solo_padded]), ends=[len(solo)])
+    unpadded = model(mx.array([solo]))
+    packed_solo = _normalize_hidden(solo_hidden, len(solo) - 1)
+    causal_solo = _normalize_hidden(unpadded, len(solo) - 1)
+    assert _cosine(packed_solo, causal_solo) >= 0.9999
+
+
+def _normalize_hidden(hidden, index: int) -> list[float]:
+    import mlx.core as mx
+
+    pooled = hidden[0, index]
+    pooled = pooled / mx.sqrt(mx.sum(pooled * pooled))
+    mx.eval(pooled)
+    return pooled.tolist()
+
+
 def test_right_pad_matches_across_the_new_buckets():
     import mlx.core as mx
 
@@ -410,6 +457,41 @@ def test_load_builds_quantized_parameters_before_load_weights(tmp_path, monkeypa
     Qwen3Scheme().load(snapshot, config, max_length=64, mx_module=mx)
     assert order == ["load_weights"]
     assert nn.quantize is _refuse
+
+
+def test_prefill_dequant_matches_quantized_matmul_and_short_rows_skip_it():
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from mlx_router.schemes import qwen3
+
+    # K and N match a Qwen3 key projection. At 1024 tokens the prefill path
+    # matches quantized_matmul exactly; a smaller toy shape does not.
+    linear = nn.Linear(2560, 1024, bias=False)
+    linear.weight = mx.random.normal(linear.weight.shape, dtype=mx.bfloat16)
+    quantized = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=4)
+    wide = mx.random.normal((4, 256, 2560), dtype=mx.bfloat16)
+    got = qwen3.apply_linear(quantized, wide)
+    expect = quantized(wide)
+    mx.eval(got, expect)
+    assert mx.max(mx.abs(got - expect)).item() == 0.0
+
+    calls: list[int] = []
+    real = mx.dequantize
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    short = mx.random.normal((1, 32, 2560), dtype=mx.bfloat16)
+    original = qwen3.mx.dequantize
+    qwen3.mx.dequantize = spy
+    try:
+        out = qwen3.apply_linear(quantized, short)
+        mx.eval(out)
+    finally:
+        qwen3.mx.dequantize = original
+    assert calls == []
 
 
 def test_partial_quant_keeps_a_float_embedding(tmp_path, monkeypatch):
