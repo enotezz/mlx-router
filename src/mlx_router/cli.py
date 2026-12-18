@@ -32,7 +32,7 @@ def parse_args(argv: list[str]) -> Config:
     parser = argparse.ArgumentParser(prog="mlx-router")
     parser.add_argument("--mode", required=True, choices=("embeddings",))
     parser.add_argument("--model", required=True)
-    parser.add_argument("--max-memory-gb", type=float, default=4.0)
+    parser.add_argument("--max-memory-gb", type=float, default=16.0)
     parser.add_argument("--ttl", type=float, default=30.0, dest="ttl_seconds")
     parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--cache-dir", type=Path, default=None)

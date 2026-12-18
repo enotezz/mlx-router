@@ -105,19 +105,19 @@ def test_edges_past_512_share_a_bucket():
     assert queue.pop_batch(now=0) == [high]
 
 
-def test_forward_stops_at_16_rows_and_4096_positions():
-    wide = BatchQueue(ttl_seconds=30, bucket=lambda _length: 512)
-    rows = [wide.try_submit(PreparedInput(ids=(1,)), now=0) for _ in range(9)]
-    assert wide.pop_batch(now=0) == rows[:8]
-    assert wide.pop_batch(now=0) == rows[8:]
+def test_forward_stops_at_32_rows_and_16384_positions():
+    wide = BatchQueue(ttl_seconds=30, bucket=lambda _length: 1024)
+    rows = [wide.try_submit(PreparedInput(ids=(1,)), now=0) for _ in range(17)]
+    assert wide.pop_batch(now=0) == rows[:16]
+    assert wide.pop_batch(now=0) == rows[16:]
     many = BatchQueue(ttl_seconds=30, bucket=lambda _length: 32)
-    shorts = [many.try_submit(PreparedInput(ids=(1,)), now=0) for _ in range(17)]
-    assert many.pop_batch(now=0) == shorts[:16]
-    assert many.pop_batch(now=0) == shorts[16:]
+    shorts = [many.try_submit(PreparedInput(ids=(1,)), now=0) for _ in range(33)]
+    assert many.pop_batch(now=0) == shorts[:32]
+    assert many.pop_batch(now=0) == shorts[32:]
 
 
-def test_one_row_wider_than_4096_runs_alone():
-    queue = BatchQueue(ttl_seconds=30, max_tokens=20000, bucket=lambda _length: 8192)
+def test_one_row_wider_than_16384_runs_alone():
+    queue = BatchQueue(ttl_seconds=30, max_tokens=20000, bucket=lambda _length: 32768)
     first = queue.try_submit(PreparedInput(ids=(1,) * 5000), now=0)
     second = queue.try_submit(PreparedInput(ids=(1,) * 5000), now=0)
     assert queue.pop_batch(now=0) == [first]

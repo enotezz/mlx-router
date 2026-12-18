@@ -32,7 +32,7 @@ def test_defaults_and_required_model(tmp_path, monkeypatch):
     cfg = parse_args(["--mode", "embeddings", "--model", "org/name"])
     assert cfg.port == 8081
     assert cfg.ttl_seconds == 30
-    assert cfg.max_memory_gb == 4
+    assert cfg.max_memory_gb == 16
     assert cfg.cache_dir == tmp_path / ".cache" / "huggingface"
     assert cfg.project is None
 
@@ -69,7 +69,7 @@ def test_chat_mode_and_missing_model_exit_2():
 def test_token_caps_default_and_parse():
     cfg = parse_args(["--mode", "embeddings", "--model", "org/name"])
     assert cfg.max_input_tokens == 8192
-    assert cfg.max_queue_tokens == 8192
+    assert cfg.max_queue_tokens == 32768
     assert cfg.max_request_inputs == 2048
     assert cfg.max_request_tokens == 300000
     custom = parse_args(

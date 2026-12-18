@@ -17,14 +17,14 @@ pip install -e ".[dev]"
 ```bash
 mlx-router --mode embeddings \
   --model mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ \
-  --max-memory-gb 4 \
+  --max-memory-gb 16 \
   --max-input-tokens 8192 \
-  --max-queue-tokens 8192 \
+  --max-queue-tokens 32768 \
   --ttl 30 \
   --port 8081
 ```
 
-`--max-input-tokens` is the per-input cap (default 8192). `--max-queue-tokens` defaults to 8192. `--max-request-inputs` defaults to 2048. `--max-request-tokens` defaults to 300000. Each flag must be at least 1. One forward is rows of one length bucket, at most 16 rows and 4096 padded positions; the oldest row runs alone when its bucket is wider. Qwen3 attention uses `mask="causal"`. Rows are right-padded, and from 128 through 640 the bucket edges step by 32, and from 704 through 2048 they step by 64.
+`--max-input-tokens` is the per-input cap (default 8192). `--max-queue-tokens` defaults to 32768. `--max-memory-gb` defaults to 16. `--max-request-inputs` defaults to 2048. `--max-request-tokens` defaults to 300000. Each flag must be at least 1. One forward is rows of one length bucket, at most 32 rows and 16384 padded positions; the oldest row runs alone when its bucket is wider. Qwen3 attention uses `mask="causal"`. Rows are right-padded, and from 128 through 640 the bucket edges step by 32, and from 704 through 2048 they step by 64.
 
 The process binds to `127.0.0.1`. `--cache-dir` defaults to `~/.cache/huggingface`, which is this process's cache root: repos are stored directly under that directory, not under `~/.cache/huggingface/hub`. Reusing an existing hub cache means `--cache-dir ~/.cache/huggingface/hub`. A second process exits instead of loading another snapshot.
 

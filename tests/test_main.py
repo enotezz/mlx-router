@@ -150,8 +150,8 @@ def test_serve_uses_configured_token_caps(tmp_path, monkeypatch):
     queue = captured["queue"]
     assert queue.max_tokens == 400
     assert queue.max_input_tokens == 100
-    assert queue.forward_max_positions == 4096
-    assert queue.batch_max_items == 16
+    assert queue.forward_max_positions == 16384
+    assert queue.batch_max_items == 32
 
 
 def test_forward_positions_do_not_grow_with_the_input_cap(tmp_path, monkeypatch):
@@ -206,7 +206,7 @@ def test_forward_positions_do_not_grow_with_the_input_cap(tmp_path, monkeypatch)
     )
     assert serve(config, deps) == 0
     queue = captured["queue"]
-    assert queue.forward_max_positions == 4096
+    assert queue.forward_max_positions == 16384
     assert queue.max_input_tokens == 8192
 
 
